@@ -1,0 +1,855 @@
+import argparse 
+import json
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, Subset, random_split
+from torch.nn.utils.rnn import pad_sequence
+
+from transformers import AutoModel 
+
+from tqdm.auto import tqdm 
+from itertools import islice  
+import csv 
+import math
+import numpy as np
+from sklearn.metrics import average_precision_score
+
+AA_TO_ID = {
+    aa: index
+    for index, aa in enumerate("ACDEFGHIKLMNPQRSTVWY", start=1)
+}
+
+def masked_dino_layer(layer, hidden, key_mask) : 
+    #we wish to apply the masking for variable length proteins in a batch for each head  
+    normalized = layer.norm1(hidden) 
+
+    attention = layer.attention.attention #gets DINOs Q,K,V
+    batch, length, _ = normalized.shape  
+
+    def split_heads(projection): # splitting into each attention head to apply the masking at each head
+        return projection(normalized).reshape(
+            batch, 
+            length, 
+            attention.num_attention_heads, 
+            attention.attention_head_size
+        ).transpose(1,2) 
+
+    #reapply attention with mask with shape B,H,L,A this allows us to perform the masking for each sequence at each head 
+    attended = F.scaled_dot_product_attention( 
+        split_heads(attention.query), 
+        split_heads(attention.key), 
+        split_heads(attention.value), 
+        attn_mask=key_mask, 
+        dropout_p=0.0 #Frozen 
+    ) 
+
+    #get back in expected shape B,L,H the shape objectives expect
+    attended = attended.transpose(1,2).reshape(batch, length, -1) 
+    attended = layer.attention.output(attended, normalized) #apply output projection
+
+    #DINO operations
+    hidden = hidden + layer.drop_path(layer.layer_scale1(attended)) 
+    hidden = hidden + layer.drop_path(layer.layer_scale2(layer.mlp(layer.norm2(hidden)))) 
+    return hidden 
+
+
+class VenusXDataset(Dataset) : 
+    def __init__(self, path, task = "residue", limit = None, max_length = 1022) : 
+        if task not in ("residue", "fragment") : 
+            raise ValueError("task must be residue or fragment")  
+
+        self.task = task  
+        self.max_length = max_length
+
+        #open csv
+        with open(path, newline="") as file:
+            self.records = list(islice(csv.DictReader(file), limit))
+
+    def __len__(self): 
+        return len(self.records) 
+
+    def __getitem__(self,index) : 
+        #get row with the input index 
+        row = self.records[index] 
+
+        #get either full or fragement protein sequence based on the task 
+        sequence = (row["seq_full"] if self.task == "residue" else row["seq_fragment"]) 
+
+        #get sequence/frag as a tensor 
+        token_ids = torch.tensor([
+            AA_TO_ID.get(aa, 21) for aa in sequence
+        ], dtype=torch.long) 
+
+        #get labels for residue level or fragment level tasks 
+        if self.task == "residue":
+            labels = torch.tensor(
+                json.loads(row["label"]), dtype=torch.long
+            )
+            if len(labels) != len(token_ids):
+                raise ValueError(f"Sequence/label mismatch: {row['uid']}")
+        else:
+            labels = torch.tensor(
+                int(row["interpro_label"]), dtype=torch.long
+            )
+
+        token_ids = token_ids[:self.max_length]
+        if self.task == "residue":
+            labels = labels[:self.max_length]
+
+        return row["uid"], token_ids, labels 
+
+    # collect p
+    def collate_proteins(self, batch):
+        uids, tokens, labels = zip(*batch)
+
+        token_ids = pad_sequence(
+            tokens, batch_first=True, padding_value=0
+        )
+
+        if self.task == "residue": 
+            #pads the samples in the batch to same length
+            labels = pad_sequence(
+                labels, batch_first=True, padding_value=-100
+            )
+        else: 
+            #turn each fragment label into a tensor, no need to pad here as task is fragment level
+            labels = torch.stack(labels)
+
+        return {
+            "uids": uids,
+            "token_ids": token_ids,
+            "attention_mask": token_ids != 0,
+            "labels": labels,
+        }
+
+
+
+class AlphaFoldDataset(Dataset) :  
+
+    def __init__(self, path, limit = None) : 
+        with open(path) as file : 
+            self.records = [json.loads(line) for line in islice(file, limit)] 
+
+    def __len__(self) : 
+        return len(self.records) 
+
+    def __getitem__(self, index) : 
+        uid, residues = next(iter(self.records[index].items()))  
+
+        #create tensor for the protein sequence, 21 is unknnown
+        token_ids = torch.tensor([AA_TO_ID.get(residue["amino_acid"], 21) for residue in residues], dtype = torch.long) 
+
+        #pretraining target sample can have some information masked from the original dataset 
+        #so we load in the mask for a sequence as well
+        ss8 = torch.tensor([
+            residue["ss8"] if residue["ss8_mask"] else -100
+            for residue in residues
+        ], dtype=torch.long) 
+
+        rsa_mask = torch.tensor([
+            residue["rsa_mask"] for residue in residues
+        ], dtype=torch.bool)
+
+        ca_mask = torch.tensor([
+            residue["distance_residue_mask"] for residue in residues
+        ], dtype=torch.bool)
+
+        rsa = torch.tensor([
+            residue["rsa"] if residue["rsa_mask"] else 0.0
+            for residue in residues
+        ], dtype=torch.float32)
+
+        ca_xyz = torch.tensor([
+            residue["ca_xyz"]
+            if residue["distance_residue_mask"]
+            else [0.0, 0.0, 0.0]
+            for residue in residues
+        ], dtype=torch.float32)
+
+        return uid, token_ids, ss8, rsa, ca_xyz, rsa_mask, ca_mask
+
+    def collate_proteins(self, batch):
+        uids, tokens, labels, rsa, ca_xyz, rsa_masks, ca_masks = zip(*batch)
+
+        token_ids = pad_sequence(
+            tokens, batch_first=True, padding_value=0
+        )
+        ss8 = pad_sequence(
+            labels, batch_first=True, padding_value=-100
+        )
+
+        return {
+            "uids": uids,
+            "token_ids": token_ids,
+            "attention_mask": token_ids != 0,
+            "ss8": ss8,
+            "rsa": pad_sequence(
+                rsa, batch_first=True, padding_value=0.0
+            ),
+            "ca_xyz": pad_sequence(
+                ca_xyz, batch_first=True, padding_value=0.0
+            ),
+            "rsa_mask": pad_sequence(
+                rsa_masks, batch_first=True, padding_value=False
+            ),
+            "ca_mask": pad_sequence(
+                ca_masks, batch_first=True, padding_value=False
+            ),
+        }
+
+    
+class MLPAdapter(nn.Module) :  
+    #MLP Adapter Network 
+    def __init__(self, dim = 384) :  
+        super().__init__()
+        self.network = nn.Sequential( 
+            nn.Linear(dim,dim), 
+            nn.GELU(), 
+            nn.Linear(dim,dim)
+        ) 
+    def forward(self, token_ids) : 
+        out = self.network(token_ids) 
+        return out 
+
+# Other adapter networks/objectives 
+
+class DinoProteinEncoder(nn.Module) :  
+    # adapter wrapper for the dino_v2 backbone
+    def __init__(self, backbone, max_length = 1022, adapter = None) : 
+        # take in the frozen backbone and max protein arguments 
+        super().__init__() 
+        self.backbone = backbone 
+        dim = backbone.config.hidden_size  
+
+        self.input_adapter = None 
+        if adapter : 
+            if adapter == "mlp" : 
+                self.input_adapter = MLPAdapter(dim = dim) 
+        
+
+        #embedding for a single residue is 1 of 22 AA tokens, each with dim of the frozen backbone (this is key for self attention) 
+        # 22 AA x backbone_dim
+        self.residue_embedding = nn.Embedding(22, dim, padding_idx = 0)  
+        #same for positions, since we inject position information into residue embeddings  
+        # AA len x backbone_dim each index has token of backbone dim length 
+        self.position_embedding = nn.Embedding(max_length, dim) 
+
+        # initializing embedding layers to random weights 
+        nn.init.normal_(self.residue_embedding.weight, std = 0.02) 
+        nn.init.normal_(self.position_embedding.weight, std = 0.02)  
+
+        #use no grad to reset padding token (first one in embedding layer) to 0 
+        with torch.no_grad(): 
+            self.residue_embedding.weight[0].zero_() 
+
+    def forward(self, token_ids, attention_mask) :  
+        length = token_ids.shape[1]  
+        if length > self.position_embedding.num_embeddings:
+            raise ValueError("Sequence exceeds the configured maximum length")
+        #initialize positions vector
+        positions = torch.arange(length, device = token_ids.device)  
+
+
+        residues = self.residue_embedding(token_ids)
+        if self.input_adapter is not None:
+            residues = residues + self.input_adapter(residues)
+        residues = residues + self.position_embedding(positions)
+
+        #below is a token we put at the front of the sequence to attend over all residues 
+        #we need this because DINO_v2 
+        cls = ( 
+            self.backbone.embeddings.cls_token + self.backbone.embeddings.position_embeddings[:,:1]
+        )  
+        cls = cls.expand(token_ids.shape[0], -1, -1)
+        inputs = torch.cat([cls, residues], dim = 1) #concat cls to front of each sequence
+
+
+        valid = attention_mask.to(device=inputs.device, dtype=torch.bool)
+
+        # create CLS tokens to add to mask
+        cls_valid = torch.ones(
+            inputs.shape[0], 1, dtype=torch.bool, device=inputs.device
+        ) 
+
+        #add CLS token to each sequence shape is no B, L + 1, ...
+        valid = torch.cat([cls_valid, valid], dim=1)
+
+        # broadcast across heads and query positions.
+        key_mask = valid[:, None, None, :]  # [batch, 1, 1, length + 1]
+
+        self.backbone.eval()
+        outputs = inputs 
+
+        #recompute attention with mask for each layer
+        for layer in self.backbone.encoder.layer:
+            outputs = masked_dino_layer(layer, outputs, key_mask)
+
+        outputs = self.backbone.layernorm(outputs)[:, 1:]
+
+        # Clear padded outputs for convenience; losses still need masks.
+        return outputs
+
+def ss8_loss(logits, targets):
+    # logits:  [B, L, 8], float
+    # targets: [B, L], long; -100 means ignore  
+    if not (targets != -100).any():
+        return logits.sum() * 0.0
+    flat_logits = logits.reshape(-1,8) # reshape for prediction 
+    flat_targets = targets.reshape(-1)   
+    out = F.cross_entropy(flat_logits, flat_targets) 
+    return out
+
+
+
+def rsa_loss(predictions, targets, mask): #mask needs to be RSA mask
+    # predictions: [B, L, 1], float
+    # targets:     [B, L], float
+    # mask:        [B, L], bool   
+
+    if not mask.any():
+        return predictions.sum() * 0.0
+    predictions = predictions.squeeze(-1) 
+    mask_predictions = predictions[mask]  
+    mask_targets = targets[mask]  
+
+    out = F.mse_loss(mask_predictions, mask_targets) 
+    return out 
+
+
+def coordinate_loss(predictions, targets, mask):
+    # predictions: [B, L, 3], float
+    # targets:     [B, L, 3], float
+    # mask:        [B, L], bool 
+    losses = []
+
+    for predicted, target, valid in zip(predictions, targets, mask):
+        if valid.sum() < 3: #need 3 valid coordinates x,y,z
+            continue
+
+        #centering
+        predicted = predicted[valid]
+        target = target[valid]
+        predicted = predicted - predicted.mean(dim=0, keepdim=True)
+        target = target - target.mean(dim=0, keepdim=True)
+
+        # using kabasch alignment algorithm
+        with torch.no_grad():
+            covariance = predicted.T @ target
+            u, _, vh = torch.linalg.svd(covariance)
+            if torch.linalg.det(u @ vh) < 0:
+                u[:, -1] *= -1
+            rotation = u @ vh
+
+        aligned = predicted @ rotation
+        losses.append(F.mse_loss(aligned, target))
+
+    if not losses:
+        return predictions.sum() * 0.0
+
+    return torch.stack(losses).mean()
+
+
+def residue_loss(logits, targets):
+    # logits:  [B, L, 2], float
+    # targets: [B, L], long; -100 means ignore  
+    if not (targets != -100).any():
+        return logits.sum() * 0.0
+    flat_logits = logits.reshape(-1,2) # reshape for prediction 
+    flat_targets = targets.reshape(-1)   
+    out = F.cross_entropy(flat_logits, flat_targets) 
+    return out
+
+def fragment_loss(logits, targets):
+    # logits:  [B, C], float; C = 10640
+    # targets: [B], long 
+    out = F.cross_entropy(logits, targets) 
+    return out
+
+
+def batch_objectives(encoder, heads, batch, task):
+    representations = encoder(batch["token_ids"], batch["attention_mask"])
+    if task == "pretrain":
+        predictions = {name: head(representations) for name, head in heads.items()}
+        losses = {
+            "ss8": ss8_loss(predictions["ss8"], batch["ss8"]),
+            "rsa": rsa_loss(predictions["rsa"], batch["rsa"], batch["rsa_mask"]),
+            "ca_xyz": coordinate_loss(predictions["ca_xyz"], batch["ca_xyz"], batch["ca_mask"]),
+        }
+        counts = {
+            "ss8": int((batch["ss8"] != -100).sum()),
+            "rsa": int(batch["rsa_mask"].sum()),
+            "ca_xyz": int((batch["ca_mask"].sum(dim=1) >= 3).sum()),
+        }
+    else:
+        if task == "fragment":
+            mask = batch["attention_mask"].unsqueeze(-1)
+            representations = (representations * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+        predictions = {task: heads[task](representations)}
+        loss_fn = residue_loss if task == "residue" else fragment_loss
+        losses = {task: loss_fn(predictions[task], batch["labels"])}
+        counts = {task: int((batch["labels"] != -100).sum())}
+    return predictions, losses, counts
+
+
+def train(
+    encoder, heads, train_loader, valid_loader, task, device, epochs, lr,
+    output_dir, loss_weights, scheduler_name="none", min_lr=0.0,
+    training_family_ids=None, checkpoint_config=None, resume_checkpoint=None,
+):
+    encoder.to(device)
+    heads.to(device)
+    parameters = [p for module in (encoder, heads) for p in module.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(parameters, lr=lr)
+    scheduler = None
+    if scheduler_name == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=min_lr)
+    weights = loss_weights if task == "pretrain" else {task: 1.0}
+    selection_metric = {"pretrain": "loss", "residue": "aupr", "fragment": "accuracy"}[task]
+    best_score = float("inf") if task == "pretrain" else -float("inf")
+    start_epoch = 0
+    if resume_checkpoint is not None:
+        if scheduler is not None and epochs != resume_checkpoint["config"]["epochs"]:
+            raise ValueError("Cosine resume requires the original --epochs total")
+        encoder.load_state_dict(resume_checkpoint["encoder_state_dict"])
+        heads.load_state_dict(resume_checkpoint["heads_state_dict"])
+        if scheduler is not None:
+            scheduler.load_state_dict(resume_checkpoint["scheduler_state_dict"])
+        optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
+        start_epoch = resume_checkpoint["epoch"]
+        best_score = resume_checkpoint["best_score"]
+        torch.set_rng_state(resume_checkpoint["rng_state"])
+        if str(device).startswith("cuda") and resume_checkpoint["cuda_rng_state"]:
+            torch.cuda.set_rng_state_all(resume_checkpoint["cuda_rng_state"])
+    if start_epoch >= epochs:
+        raise ValueError(f"Checkpoint completed {start_epoch} epochs; --epochs is the total, not additional epochs")
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for epoch in range(start_epoch, epochs):
+        encoder.train()
+        heads.train()
+        updates, total = 0, 0.0
+        progress = tqdm(train_loader, desc=f"Epoch {epoch + 1}/{epochs}")
+        for batch in progress:
+            batch = {key: value.to(device) if torch.is_tensor(value) else value for key, value in batch.items()}
+            optimizer.zero_grad(set_to_none=True)
+            _, losses, counts = batch_objectives(encoder, heads, batch, task)
+            if not any(counts[name] and weights[name] > 0 for name in counts):
+                continue
+            loss = sum(weights[name] * value for name, value in losses.items())
+            if not torch.isfinite(loss):
+                raise ValueError("Non-finite training loss")
+            loss.backward()
+            optimizer.step()
+            updates += 1
+            total += loss.item()
+            progress.set_postfix(loss=loss.item(), lr=optimizer.param_groups[0]["lr"])
+        if not updates:
+            raise ValueError("No training batches contained usable targets")
+
+        metrics = evaluate(encoder, heads, valid_loader, task, device, training_family_ids, loss_weights)
+        score = metrics[selection_metric]
+        improved = score < best_score if task == "pretrain" else score > best_score
+        if improved:
+            best_score = score
+        if scheduler is not None:
+            scheduler.step()
+        checkpoint = {
+            "epoch": epoch + 1, "task": task, "config": checkpoint_config or {},
+            "encoder_state_dict": encoder.state_dict(), "heads_state_dict": heads.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+            "best_score": best_score, "selection_metric": selection_metric, "metrics": metrics,
+            "training_family_ids": sorted(training_family_ids or []),
+            "rng_state": torch.get_rng_state(),
+            "cuda_rng_state": torch.cuda.get_rng_state_all() if str(device).startswith("cuda") else [],
+        }
+        for name in (["best.pt", "latest.pt"] if improved else ["latest.pt"]):
+            path = output_dir / name
+            temporary = path.with_suffix(".pt.tmp")
+            torch.save(checkpoint, temporary)
+            temporary.replace(path)
+        record = {"epoch": epoch + 1, "train_loss_batch_mean": total / updates, "validation": metrics}
+        with (output_dir / "metrics.jsonl").open("a") as file:
+            file.write(json.dumps(record, allow_nan=False) + "\n")
+        print(json.dumps(record, allow_nan=False))
+    return metrics
+
+
+@torch.no_grad()
+def evaluate(encoder, heads, loader, task, device, training_family_ids=None, loss_weights=None):
+    encoder.to(device).eval()
+    heads.to(device).eval()
+    weights = (loss_weights or {"ss8": 1.0, "rsa": 1.0, "ca_xyz": 1.0}) if task == "pretrain" else {task: 1.0}
+    totals, counts = {}, {}
+    correct, rsa_absolute = 0, 0.0
+    targets, guesses, probabilities = [], [], []
+
+    for batch in tqdm(loader, desc="Evaluate", leave=False):
+        batch = {key: value.to(device) if torch.is_tensor(value) else value for key, value in batch.items()}
+        predictions, losses, batch_counts = batch_objectives(encoder, heads, batch, task)
+        for name, loss in losses.items():
+            if not torch.isfinite(loss):
+                raise ValueError(f"Non-finite {name} evaluation loss")
+            totals[name] = totals.get(name, 0.0) + loss.item() * batch_counts[name]
+            counts[name] = counts.get(name, 0) + batch_counts[name]
+        if task == "pretrain":
+            valid = batch["ss8"] != -100
+            correct += int((predictions["ss8"].argmax(dim=-1)[valid] == batch["ss8"][valid]).sum())
+            valid = batch["rsa_mask"]
+            rsa_absolute += (predictions["rsa"].squeeze(-1)[valid] - batch["rsa"][valid]).abs().sum().item()
+        else:
+            valid = batch["labels"] != -100
+            logits = predictions[task][valid]
+            if task == "residue":
+                probability = logits.softmax(dim=-1)[:, 1]
+                guess = (probability > 0.5).long()
+                probabilities.append(probability.cpu().numpy())
+            else:
+                guess = logits.argmax(dim=-1)
+            dtype = np.int8 if task == "residue" else np.int64
+            targets.append(batch["labels"][valid].cpu().numpy().astype(dtype))
+            guesses.append(guess.cpu().numpy().astype(dtype))
+
+    if not any(counts.get(name, 0) and weight > 0 for name, weight in weights.items()):
+        raise ValueError("Evaluation contains no valid targets for the enabled objectives")
+    metrics = {"loss": sum(weights[name] * totals[name] / count for name, count in counts.items() if count)}
+    if task == "pretrain":
+        metrics.update({f"{name}_loss": totals[name] / count if count else None for name, count in counts.items()})
+        metrics["valid_counts"] = counts
+        metrics["ss8_accuracy"] = correct / counts["ss8"] if counts["ss8"] else None
+        metrics["rsa_mae"] = rsa_absolute / counts["rsa"] if counts["rsa"] else None
+        return metrics
+
+    def summarize(truth, predicted, scores=None):
+        if not len(truth):
+            return {"count": 0}
+        classes = max(2, int(max(truth.max(), predicted.max())) + 1)
+        support = np.bincount(truth, minlength=classes).astype(float)
+        assigned = np.bincount(predicted, minlength=classes).astype(float)
+        tp = np.bincount(truth[truth == predicted], minlength=classes).astype(float)
+        active = support + assigned > 0
+        precision = np.divide(tp, assigned, out=np.zeros(classes), where=assigned > 0)
+        recall = np.divide(tp, support, out=np.zeros(classes), where=support > 0)
+        f1 = np.divide(2 * tp, support + assigned, out=np.zeros(classes), where=active)
+        count = len(truth)
+        denominator = math.sqrt(max(0.0, (count ** 2 - assigned @ assigned) * (count ** 2 - support @ support)))
+        result = {
+            "count": count, "accuracy": float(tp.sum() / count),
+            "precision": float(precision[active].mean()), "recall": float(recall[active].mean()),
+            "macro_f1": float(f1[active].mean()),
+            "mcc": float((tp.sum() * count - support @ assigned) / denominator) if denominator else 0.0,
+        }
+        if scores is not None:
+            result.update({
+                "aupr": float(average_precision_score(truth, scores)) if support[1] else 0.0,
+                "precision_1": float(precision[1]), "recall_1": float(recall[1]), "f1_1": float(f1[1]),
+                "classwise_f1_0": float(f1[0]), "classwise_f1_1": float(f1[1]),
+            })
+        else:
+            result["f1"] = result["macro_f1"]
+        return result
+
+    truth, predicted = np.concatenate(targets), np.concatenate(guesses)
+    scores = np.concatenate(probabilities) if probabilities else None
+    metrics.update(summarize(truth, predicted, scores))
+    if task == "fragment" and training_family_ids is not None:
+        selected = np.isin(truth, list(training_family_ids))
+        metrics["seen_families"] = summarize(truth[selected], predicted[selected])
+        metrics["unseen_family_count"] = int((~selected).sum())
+    return metrics
+
+
+if __name__ == "__main__" :  
+
+    parser = argparse.ArgumentParser() 
+    parser.add_argument( "--backbone", 
+                        default = "dinov2-small", 
+                        choices = ["dinov2-small"],
+                        help = "put base model of choice in models/ and give name of file in this argument" 
+                        ) 
+    parser.add_argument("--adapter",  
+                        choices = ["mlp"],
+                        help = "Enable an input adapter" 
+                       )   
+    parser.add_argument("--mode", 
+                        type = str,  
+                        default = "train",
+                        choices = ["pretrain", "train", "eval"],
+                        help = "Pretrain mode or train mode" 
+                       ) 
+    parser.add_argument("--limit",  
+                        type=int, 
+                        default=None,
+                        help = "Maximum number of proteins" 
+                       )  
+    parser.add_argument("--batch_size",  
+                        type=int, 
+                        default=16,
+                        help = "Batch size " 
+                       )  
+    parser.add_argument(
+        "--venus_dataset",
+        choices=[
+            "VenusX_Res_Dom_MP50",
+            "VenusX_Res_Dom_X",
+            "VenusX_Res_Evo_X",
+            "VenusX_Frag_Dom_MF50",
+        ],
+        default="VenusX_Res_Dom_X",
+        help="VENUS-X benchmark to train on",
+    ) 
+    parser.add_argument("--checkpoint", type=Path) 
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--ss8_weight", type=float, default=1.0)
+    parser.add_argument("--rsa_weight", type=float, default=1.0)
+    parser.add_argument("--ca_weight", type=float, default=1.0)
+    parser.add_argument("--scheduler", choices=["none", "cosine"], default="none")
+    parser.add_argument("--min_lr", type=float, default=0.0)
+    parser.add_argument("--output_dir", type=Path)
+    parser.add_argument("--resume", type=Path)
+    parser.add_argument("--seed", type=int, default=3407)
+    parser.add_argument("--valid_fraction", type=float, default=0.1)
+
+    # note: we already excluded venus_x from alpha fold so should be good 
+
+    #args for learning rate and learning rate schedule, optimizer etc. 
+    #optionally use a config file for params
+
+
+    args = parser.parse_args()  
+    if args.resume and (args.checkpoint or args.mode == "eval"):
+        parser.error("Use --resume for training, or --checkpoint for initialization/evaluation")
+    checkpoint = None
+    if args.resume or args.checkpoint:
+        checkpoint = torch.load(args.resume or args.checkpoint, map_location="cpu", weights_only=True)
+        saved_config = checkpoint["config"]
+        if args.resume:
+            requested_epochs = args.epochs
+            for name, value in saved_config.items():
+                if name in vars(args) and name not in ("device", "output_dir", "resume", "checkpoint"):
+                    setattr(args, name, value)
+            args.epochs = requested_epochs if requested_epochs is not None else saved_config["epochs"]
+        else:
+            for name in ("backbone", "adapter"):
+                setattr(args, name, saved_config[name])
+            if args.mode == "eval":
+                args.venus_dataset = saved_config["venus_dataset"]
+                for name in ("ss8_weight", "rsa_weight", "ca_weight"):
+                    setattr(args, name, saved_config[name])
+    args.epochs = args.epochs if args.epochs is not None else 10
+    if args.limit is not None and args.limit <= 0:
+        parser.error("--limit must be greater than 0")
+    if args.batch_size <= 0:
+        parser.error("--batch_size must be greater than 0")
+    if args.mode == "eval" and args.checkpoint is None:
+        parser.error("--checkpoint is required when --mode eval is selected")
+    if args.epochs <= 0 or not math.isfinite(args.lr) or args.lr <= 0:
+        parser.error("--epochs and --lr must be positive")
+    if not math.isfinite(args.min_lr) or not 0 <= args.min_lr <= args.lr:
+        parser.error("--min_lr must be between 0 and --lr")
+    if not 0 < args.valid_fraction < 1:
+        parser.error("--valid_fraction must be between 0 and 1")
+    loss_weights = {"ss8": args.ss8_weight, "rsa": args.rsa_weight, "ca_xyz": args.ca_weight}
+    if any(not math.isfinite(weight) or weight < 0 for weight in loss_weights.values()) or not any(loss_weights.values()):
+        parser.error("Loss weights must be nonnegative, finite, and at least one must be positive")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is not available; use --device cpu")
+    project_root = Path(__file__).resolve().parents[2]
+    task = checkpoint["task"] if args.mode == "eval" else (
+        "pretrain" if args.mode == "pretrain" else (
+            "fragment" if args.venus_dataset.startswith("VenusX_Frag_") else "residue"
+        )
+    )
+    if args.output_dir is None:
+        args.output_dir = args.resume.parent if args.resume else project_root / "checkpoints" / (
+            "pretrain" if task == "pretrain" else args.venus_dataset
+        )
+    if args.mode != "eval" and not args.resume and (args.output_dir / "latest.pt").exists():
+        parser.error("Output already contains a run; use --resume or a different --output_dir")
+    torch.manual_seed(args.seed)
+
+    #loading model
+    backbone = AutoModel.from_pretrained( 
+        Path(__file__).resolve().parents[2] / "models" / args.backbone, 
+        local_files_only=True
+    ) 
+
+    #freezing backbone
+    for parameter in backbone.parameters(): 
+        parameter.requires_grad = False   
+
+    encoder = None 
+    if args.backbone == "dinov2-small" :  
+        encoder = DinoProteinEncoder(backbone, adapter = args.adapter)
+    if checkpoint is not None and not args.resume:
+        encoder.load_state_dict(checkpoint["encoder_state_dict"])
+
+    embedding_dim = backbone.config.hidden_size  
+
+    #loading dataset and dataloader
+    dataset,loader = None, None
+    training_family_ids = None
+    checkpoint_config = {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()}
+
+    if task == "pretrain" :  
+        dataset = AlphaFoldDataset(
+            Path(__file__).resolve().parents[2] / "data/alpha_db/pretrain_protein_sequences.jsonl", 
+            checkpoint["config"]["limit"] if args.mode == "eval" else args.limit
+        )
+        if len(dataset) < 2:
+            parser.error("Pretraining requires at least two proteins")
+        if args.resume or args.mode == "eval":
+            split_config = checkpoint["config"]
+            if len(dataset) != split_config["dataset_size"]:
+                parser.error("AlphaFold record count differs from the checkpoint")
+            train_dataset = Subset(dataset, split_config["train_indices"])
+            valid_dataset = Subset(dataset, split_config["valid_indices"])
+        else:
+            valid_size = min(len(dataset) - 1, max(1, int(len(dataset) * args.valid_fraction)))
+            train_dataset, valid_dataset = random_split(
+                dataset, [len(dataset) - valid_size, valid_size],
+                generator=torch.Generator().manual_seed(args.seed),
+            )
+        checkpoint_config.update({
+            "dataset_size": len(dataset), "train_indices": list(train_dataset.indices),
+            "valid_indices": list(valid_dataset.indices),
+        })
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            collate_fn=dataset.collate_proteins,
+        )
+        valid_loader = DataLoader(
+            valid_dataset, batch_size=args.batch_size, shuffle=False,
+            collate_fn=dataset.collate_proteins,
+        )
+        if args.mode == "eval":
+            test_loader = valid_loader
+
+        # module dictionary for pre train prediction heads 
+        # ss8 has dim = 8 for 8 possible ss8 values 
+        # rsa has dim = 1 for a float representing solvent accessibility 
+        # ca_xyz is dim = 3 for 3 dim 
+        heads = nn.ModuleDict({ 
+            "ss8" : nn.Linear(embedding_dim, 8), 
+            "rsa" : nn.Sequential(
+                nn.Linear(embedding_dim, 1),
+                nn.Sigmoid()
+            ), 
+            "ca_xyz" : nn.Linear(embedding_dim, 3)
+        })
+
+    elif args.mode == "train":
+        project_root = Path(__file__).resolve().parents[2]
+        dataset_dir = (
+            project_root / "data/venus_x/scratch" / args.venus_dataset
+        )
+
+        task = (
+            "fragment"
+            if args.venus_dataset.startswith("VenusX_Frag_")
+            else "residue"
+        )
+
+        train_dataset = VenusXDataset(
+            dataset_dir / "train.csv",
+            task=task,
+            limit=args.limit,
+        )
+        valid_dataset = VenusXDataset(
+            dataset_dir / "valid.csv",
+            task=task,
+            limit=args.limit,
+        )
+
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            collate_fn=train_dataset.collate_proteins,
+        )
+        valid_loader = DataLoader(
+            valid_dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            collate_fn=valid_dataset.collate_proteins,
+        )
+
+        num_classes = 2
+        if task == "fragment":
+            # Read the full label vocabulary even when --limit selects a subset.
+            with open(dataset_dir / "train.csv", newline="") as file:
+                num_classes = 1 + max(int(row["interpro_label"]) for row in csv.DictReader(file))
+            training_family_ids = {int(row["interpro_label"]) for row in train_dataset.records}
+        checkpoint_config["num_classes"] = num_classes
+
+        heads = nn.ModuleDict({
+            task: nn.Linear(embedding_dim, num_classes),
+        })
+
+
+    elif args.mode == "eval" :  
+        project_root = Path(__file__).resolve().parents[2]
+        dataset_dir = (
+            project_root / "data/venus_x/scratch" / args.venus_dataset
+        )
+
+        task = (
+            "fragment"
+            if args.venus_dataset.startswith("VenusX_Frag_")
+            else "residue"
+        )
+
+        test_dataset = VenusXDataset(
+            dataset_dir / "test.csv",
+            task=task,
+            limit=args.limit,
+        )  
+        test_loader = DataLoader(
+            test_dataset, batch_size=args.batch_size, shuffle=False,
+            collate_fn=test_dataset.collate_proteins,
+        )
+        heads = nn.ModuleDict({task: nn.Linear(embedding_dim, checkpoint["config"]["num_classes"])})
+        training_family_ids = set(checkpoint["training_family_ids"]) if task == "fragment" else None
+
+        
+    else:
+        pass
+
+    if args.mode == "eval":
+        heads.load_state_dict(checkpoint["heads_state_dict"])
+        metrics = evaluate(encoder, heads, test_loader, task, args.device, training_family_ids, loss_weights)
+        print(json.dumps(metrics, indent=2, allow_nan=False))
+    else:
+        train(
+            encoder, heads, train_loader, valid_loader, task, args.device, args.epochs, args.lr,
+            output_dir=args.output_dir, loss_weights=loss_weights,
+            scheduler_name=args.scheduler, min_lr=args.min_lr,
+            training_family_ids=training_family_ids, checkpoint_config=checkpoint_config,
+            resume_checkpoint=checkpoint if args.resume else None,
+        )
+
+        
+
+    #adb losses 
+    #venus x losses 
+    #training loop 
+
+
+    # train() 
+
+# example save code during training below
+#     torch.save(
+#     {
+#         "encoder_state_dict": encoder.state_dict(),
+#         "head_state_dict": head.state_dict(),
+#     },
+#     "checkpoints/best.pt",
+# )

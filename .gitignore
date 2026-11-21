@@ -1,0 +1,7 @@
+.tools/ 
+.venv/
+alpha_db/ 
+venus_x/
+models/ 
+tests/ 
+notes.txt

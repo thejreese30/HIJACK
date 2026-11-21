@@ -1,0 +1,21 @@
+# Model training and pretrained transformer backbones
+torch>=2.6,<3
+transformers>=4.45,<5
+safetensors>=0.5,<1
+
+# Hugging Face downloads and dataset loading
+huggingface-hub>=0.34,<1
+datasets>=3,<5
+
+# Data manipulation and Parquet storage
+numpy>=1.26,<3
+pandas>=2.2,<3
+pyarrow>=18,<25
+
+# Protein sequence and structure processing
+biopython>=1.85,<2
+
+# Evaluation, plotting, and progress reporting
+scikit-learn>=1.6,<2
+matplotlib>=3.9,<4
+tqdm>=4.67,<5
