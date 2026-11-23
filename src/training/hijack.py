@@ -1,11 +1,12 @@
 import argparse 
 import json
+from collections import Counter
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader, Subset, random_split
+from torch.utils.data import Dataset, DataLoader, Subset, WeightedRandomSampler, random_split
 from torch.nn.utils.rnn import pad_sequence
 
 from transformers import AutoModel 
@@ -14,6 +15,7 @@ from tqdm.auto import tqdm
 from itertools import islice  
 import csv 
 import math
+import random
 import numpy as np
 from sklearn.metrics import average_precision_score
 
@@ -57,7 +59,8 @@ def masked_dino_layer(layer, hidden, key_mask) :
 
 
 class VenusXDataset(Dataset) : 
-    def __init__(self, path, task = "residue", limit = None, max_length = 1022) : 
+    def __init__(self, path, task = "residue", limit = None, max_length = 1022,
+                 subset_seed = None) :
         if task not in ("residue", "fragment") : 
             raise ValueError("task must be residue or fragment")  
 
@@ -66,7 +69,13 @@ class VenusXDataset(Dataset) :
 
         #open csv
         with open(path, newline="") as file:
-            self.records = list(islice(csv.DictReader(file), limit))
+            if subset_seed is None or limit is None:
+                self.records = list(islice(csv.DictReader(file), limit))
+            else:
+                row_count = sum(1 for _ in csv.DictReader(file))
+                selected = set(random.Random(subset_seed).sample(range(row_count), min(limit, row_count)))
+                file.seek(0)
+                self.records = [row for index, row in enumerate(csv.DictReader(file)) if index in selected]
 
     def __len__(self): 
         return len(self.records) 
@@ -218,11 +227,13 @@ class MLPAdapter(nn.Module) :
 
 class DinoProteinEncoder(nn.Module) :  
     # adapter wrapper for the dino_v2 backbone
-    def __init__(self, backbone, max_length = 1022, adapter = None) : 
+    def __init__(self, backbone, max_length = 1022, adapter = None,
+                 encoder_dropout = 0.0, position_encoding = "learned") :
         # take in the frozen backbone and max protein arguments 
         super().__init__() 
         self.backbone = backbone 
         dim = backbone.config.hidden_size  
+        self.output_dropout = nn.Dropout(p = encoder_dropout)
 
         self.input_adapter = None 
         if adapter : 
@@ -240,6 +251,19 @@ class DinoProteinEncoder(nn.Module) :
         # initializing embedding layers to random weights 
         nn.init.normal_(self.residue_embedding.weight, std = 0.02) 
         nn.init.normal_(self.position_embedding.weight, std = 0.02)  
+
+        if position_encoding == "sinusoidal" :
+            positions = torch.arange(max_length, dtype = torch.float32)[:, None]
+            frequencies = 10000.0 ** (-torch.arange(0, dim, 2, dtype = torch.float32) / dim)
+            angles = positions * frequencies
+            table = torch.empty_like(self.position_embedding.weight)
+            table[:, 0::2] = angles.sin()
+            table[:, 1::2] = angles[:, :dim // 2].cos()
+            #match the initial scale of the learned position embeddings
+            table *= 0.02 / table.std(unbiased = False)
+            with torch.no_grad():
+                self.position_embedding.weight.copy_(table)
+            self.position_embedding.weight.requires_grad_(False)
 
         #use no grad to reset padding token (first one in embedding layer) to 0 
         with torch.no_grad(): 
@@ -290,7 +314,7 @@ class DinoProteinEncoder(nn.Module) :
         outputs = self.backbone.layernorm(outputs)[:, 1:]
 
         # Clear padded outputs for convenience; losses still need masks.
-        return outputs
+        return self.output_dropout(outputs)
 
 def ss8_loss(logits, targets):
     # logits:  [B, L, 8], float
@@ -352,11 +376,16 @@ def coordinate_loss(predictions, targets, mask):
     return torch.stack(losses).mean()
 
 
-def residue_loss(logits, targets):
+def residue_loss(logits, targets, focal_gamma=0.0):
     # logits:  [B, L, 2], float
     # targets: [B, L], long; -100 means ignore  
-    if not (targets != -100).any():
+    valid = targets != -100
+    if not valid.any():
         return logits.sum() * 0.0
+    if focal_gamma:
+        ce = F.cross_entropy(logits[valid], targets[valid], reduction="none")
+        p_true = (-ce).exp()
+        return ((1.0 - p_true).pow(focal_gamma) * ce).mean()
     flat_logits = logits.reshape(-1,2) # reshape for prediction 
     flat_targets = targets.reshape(-1)   
     out = F.cross_entropy(flat_logits, flat_targets) 
@@ -369,7 +398,7 @@ def fragment_loss(logits, targets):
     return out
 
 
-def batch_objectives(encoder, heads, batch, task):
+def batch_objectives(encoder, heads, batch, task, focal_gamma=0.0):
     representations = encoder(batch["token_ids"], batch["attention_mask"])
     if task == "pretrain":
         predictions = {name: head(representations) for name, head in heads.items()}
@@ -388,8 +417,10 @@ def batch_objectives(encoder, heads, batch, task):
             mask = batch["attention_mask"].unsqueeze(-1)
             representations = (representations * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
         predictions = {task: heads[task](representations)}
-        loss_fn = residue_loss if task == "residue" else fragment_loss
-        losses = {task: loss_fn(predictions[task], batch["labels"])}
+        if task == "residue":
+            losses = {task: residue_loss(predictions[task], batch["labels"], focal_gamma)}
+        else:
+            losses = {task: fragment_loss(predictions[task], batch["labels"])}
         counts = {task: int((batch["labels"] != -100).sum())}
     return predictions, losses, counts
 
@@ -397,7 +428,8 @@ def batch_objectives(encoder, heads, batch, task):
 def train(
     encoder, heads, train_loader, valid_loader, task, device, epochs, lr,
     output_dir, loss_weights, scheduler_name="none", min_lr=0.0,
-    training_family_ids=None, checkpoint_config=None, resume_checkpoint=None,
+    training_family_ids=None, checkpoint_config=None, resume_checkpoint=None, threshold=0.5,
+    focal_gamma=0.0,
 ):
     encoder.to(device)
     heads.to(device)
@@ -436,7 +468,9 @@ def train(
         for batch in progress:
             batch = {key: value.to(device) if torch.is_tensor(value) else value for key, value in batch.items()}
             optimizer.zero_grad(set_to_none=True)
-            _, losses, counts = batch_objectives(encoder, heads, batch, task)
+            _, losses, counts = batch_objectives(
+                encoder, heads, batch, task, focal_gamma=focal_gamma,
+            )
             if not any(counts[name] and weights[name] > 0 for name in counts):
                 continue
             loss = sum(weights[name] * value for name, value in losses.items())
@@ -450,7 +484,10 @@ def train(
         if not updates:
             raise ValueError("No training batches contained usable targets")
 
-        metrics = evaluate(encoder, heads, valid_loader, task, device, training_family_ids, loss_weights)
+        metrics = evaluate(
+            encoder, heads, valid_loader, task, device, training_family_ids, loss_weights,
+            threshold=threshold,
+        )
         score = metrics[selection_metric]
         improved = score < best_score if task == "pretrain" else score > best_score
         if improved:
@@ -480,7 +517,7 @@ def train(
 
 
 @torch.no_grad()
-def evaluate(encoder, heads, loader, task, device, training_family_ids=None, loss_weights=None):
+def evaluate(encoder, heads, loader, task, device, training_family_ids=None, loss_weights=None, threshold=0.5):
     encoder.to(device).eval()
     heads.to(device).eval()
     weights = (loss_weights or {"ss8": 1.0, "rsa": 1.0, "ca_xyz": 1.0}) if task == "pretrain" else {task: 1.0}
@@ -506,7 +543,7 @@ def evaluate(encoder, heads, loader, task, device, training_family_ids=None, los
             logits = predictions[task][valid]
             if task == "residue":
                 probability = logits.softmax(dim=-1)[:, 1]
-                guess = (probability > 0.5).long()
+                guess = (probability > threshold).long()
                 probabilities.append(probability.cpu().numpy())
             else:
                 guess = logits.argmax(dim=-1)
@@ -556,11 +593,25 @@ def evaluate(encoder, heads, loader, task, device, training_family_ids=None, los
     truth, predicted = np.concatenate(targets), np.concatenate(guesses)
     scores = np.concatenate(probabilities) if probabilities else None
     metrics.update(summarize(truth, predicted, scores))
+    if task == "residue":
+        metrics["threshold"] = threshold
     if task == "fragment" and training_family_ids is not None:
         selected = np.isin(truth, list(training_family_ids))
         metrics["seen_families"] = summarize(truth[selected], predicted[selected])
         metrics["unseen_family_count"] = int((~selected).sum())
     return metrics
+
+
+def make_venus_heads(task, embedding_dim, num_classes, residue_head_hidden):
+    if task == "residue" and residue_head_hidden > 0:
+        head = nn.Sequential(
+            nn.Linear(embedding_dim, residue_head_hidden),
+            nn.ReLU(),
+            nn.Linear(residue_head_hidden, num_classes),
+        )
+    else:
+        head = nn.Linear(embedding_dim, num_classes)
+    return nn.ModuleDict({task: head})
 
 
 if __name__ == "__main__" :  
@@ -571,6 +622,8 @@ if __name__ == "__main__" :
                         choices = ["dinov2-small"],
                         help = "put base model of choice in models/ and give name of file in this argument" 
                         ) 
+    parser.add_argument("--random_backbone", action="store_true",
+                        help="Initialize DINO from config with random weights")
     parser.add_argument("--adapter",  
                         choices = ["mlp"],
                         help = "Enable an input adapter" 
@@ -603,9 +656,25 @@ if __name__ == "__main__" :
         help="VENUS-X benchmark to train on",
     ) 
     parser.add_argument("--checkpoint", type=Path) 
+    parser.add_argument("--threshold", type=float, default=0.5,
+                        help="Positive probability threshold for residue metrics")
+    parser.add_argument("--eval_split", choices=["valid", "test"], default="test",
+                        help="VENUS-X split to score in eval mode")
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--encoder_dropout", type=float,
+                        help="Dropout on encoder outputs (default: 0.0)")
+    parser.add_argument("--position_encoding", choices=["learned", "sinusoidal"],
+                        default="learned", help="Positional embeddings for a fresh encoder")
+    parser.add_argument("--family_balanced_sampling", action="store_true",
+                        help="Sample VENUS-X training rows by inverse square-root family count")
+    parser.add_argument("--train_subset", choices=["first", "random"], default="first",
+                        help="How --limit selects VENUS-X training rows")
+    parser.add_argument("--residue_head_hidden", type=int, default=0,
+                        help="Residue head hidden width (0 uses a linear head)")
+    parser.add_argument("--focal_gamma", type=float, default=0.0,
+                        help="Residue focal loss gamma (0 uses cross-entropy)")
     parser.add_argument("--ss8_weight", type=float, default=1.0)
     parser.add_argument("--rsa_weight", type=float, default=1.0)
     parser.add_argument("--ca_weight", type=float, default=1.0)
@@ -621,7 +690,6 @@ if __name__ == "__main__" :
     #args for learning rate and learning rate schedule, optimizer etc. 
     #optionally use a config file for params
 
-
     args = parser.parse_args()  
     if args.resume and (args.checkpoint or args.mode == "eval"):
         parser.error("Use --resume for training, or --checkpoint for initialization/evaluation")
@@ -629,6 +697,14 @@ if __name__ == "__main__" :
     if args.resume or args.checkpoint:
         checkpoint = torch.load(args.resume or args.checkpoint, map_location="cpu", weights_only=True)
         saved_config = checkpoint["config"]
+        saved_config.setdefault("encoder_dropout", 0.0)
+        saved_config.setdefault("position_encoding", "learned")
+        saved_config.setdefault("family_balanced_sampling", False)
+        saved_config.setdefault("train_subset", "first")
+        saved_config.setdefault("residue_head_hidden", 0)
+        saved_config.setdefault("threshold", 0.5)
+        saved_config.setdefault("focal_gamma", 0.0)
+        saved_config.setdefault("random_backbone", False)
         if args.resume:
             requested_epochs = args.epochs
             for name, value in saved_config.items():
@@ -636,17 +712,29 @@ if __name__ == "__main__" :
                     setattr(args, name, value)
             args.epochs = requested_epochs if requested_epochs is not None else saved_config["epochs"]
         else:
-            for name in ("backbone", "adapter"):
+            for name in ("backbone", "adapter", "position_encoding", "random_backbone"):
                 setattr(args, name, saved_config[name])
+            if args.encoder_dropout is None or args.mode == "eval":
+                args.encoder_dropout = saved_config["encoder_dropout"]
             if args.mode == "eval":
                 args.venus_dataset = saved_config["venus_dataset"]
-                for name in ("ss8_weight", "rsa_weight", "ca_weight"):
+                for name in ("ss8_weight", "rsa_weight", "ca_weight", "residue_head_hidden"):
                     setattr(args, name, saved_config[name])
     args.epochs = args.epochs if args.epochs is not None else 10
+    if args.encoder_dropout is None:
+        args.encoder_dropout = 0.0
+    if not 0 <= args.encoder_dropout < 1:
+        parser.error("--encoder_dropout must be in [0, 1)")
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be greater than 0")
     if args.batch_size <= 0:
         parser.error("--batch_size must be greater than 0")
+    if not 0 <= args.threshold <= 1:
+        parser.error("--threshold must be in [0, 1]")
+    if args.residue_head_hidden < 0:
+        parser.error("--residue_head_hidden must be nonnegative")
+    if not math.isfinite(args.focal_gamma) or args.focal_gamma < 0:
+        parser.error("--focal_gamma must be finite and nonnegative")
     if args.mode == "eval" and args.checkpoint is None:
         parser.error("--checkpoint is required when --mode eval is selected")
     if args.epochs <= 0 or not math.isfinite(args.lr) or args.lr <= 0:
@@ -675,10 +763,15 @@ if __name__ == "__main__" :
     torch.manual_seed(args.seed)
 
     #loading model
-    backbone = AutoModel.from_pretrained( 
-        Path(__file__).resolve().parents[2] / "models" / args.backbone, 
-        local_files_only=True
-    ) 
+    model_path = project_root / "models" / args.backbone
+    backbone = AutoModel.from_pretrained(model_path, local_files_only=True)
+    if args.random_backbone:
+        config = backbone.config
+        del backbone
+        # Keep the same RNG state for the trainable encoder inputs and head.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(args.seed)
+            backbone = AutoModel.from_config(config)
 
     #freezing backbone
     for parameter in backbone.parameters(): 
@@ -686,7 +779,10 @@ if __name__ == "__main__" :
 
     encoder = None 
     if args.backbone == "dinov2-small" :  
-        encoder = DinoProteinEncoder(backbone, adapter = args.adapter)
+        encoder = DinoProteinEncoder(
+            backbone, adapter = args.adapter, encoder_dropout = args.encoder_dropout,
+            position_encoding = args.position_encoding,
+        )
     if checkpoint is not None and not args.resume:
         encoder.load_state_dict(checkpoint["encoder_state_dict"])
 
@@ -762,6 +858,7 @@ if __name__ == "__main__" :
             dataset_dir / "train.csv",
             task=task,
             limit=args.limit,
+            subset_seed=args.seed if args.train_subset == "random" else None,
         )
         valid_dataset = VenusXDataset(
             dataset_dir / "valid.csv",
@@ -769,10 +866,20 @@ if __name__ == "__main__" :
             limit=args.limit,
         )
 
+        sampler = None
+        if args.family_balanced_sampling:
+            families = [row["interpro_id"] for row in train_dataset.records]
+            counts = Counter(families)
+            weights = [1.0 / math.sqrt(counts[family]) for family in families]
+            sampler = WeightedRandomSampler(
+                weights, num_samples=len(train_dataset), replacement=True
+            )
+
         train_loader = DataLoader(
             train_dataset,
             batch_size=args.batch_size,
-            shuffle=True,
+            shuffle=sampler is None,
+            sampler=sampler,
             collate_fn=train_dataset.collate_proteins,
         )
         valid_loader = DataLoader(
@@ -790,9 +897,7 @@ if __name__ == "__main__" :
             training_family_ids = {int(row["interpro_label"]) for row in train_dataset.records}
         checkpoint_config["num_classes"] = num_classes
 
-        heads = nn.ModuleDict({
-            task: nn.Linear(embedding_dim, num_classes),
-        })
+        heads = make_venus_heads(task, embedding_dim, num_classes, args.residue_head_hidden)
 
 
     elif args.mode == "eval" :  
@@ -808,7 +913,7 @@ if __name__ == "__main__" :
         )
 
         test_dataset = VenusXDataset(
-            dataset_dir / "test.csv",
+            dataset_dir / f"{args.eval_split}.csv",
             task=task,
             limit=args.limit,
         )  
@@ -816,7 +921,9 @@ if __name__ == "__main__" :
             test_dataset, batch_size=args.batch_size, shuffle=False,
             collate_fn=test_dataset.collate_proteins,
         )
-        heads = nn.ModuleDict({task: nn.Linear(embedding_dim, checkpoint["config"]["num_classes"])})
+        heads = make_venus_heads(
+            task, embedding_dim, checkpoint["config"]["num_classes"], args.residue_head_hidden,
+        )
         training_family_ids = set(checkpoint["training_family_ids"]) if task == "fragment" else None
 
         
@@ -825,7 +932,10 @@ if __name__ == "__main__" :
 
     if args.mode == "eval":
         heads.load_state_dict(checkpoint["heads_state_dict"])
-        metrics = evaluate(encoder, heads, test_loader, task, args.device, training_family_ids, loss_weights)
+        metrics = evaluate(
+            encoder, heads, test_loader, task, args.device, training_family_ids, loss_weights,
+            threshold=args.threshold,
+        )
         print(json.dumps(metrics, indent=2, allow_nan=False))
     else:
         train(
@@ -834,22 +944,6 @@ if __name__ == "__main__" :
             scheduler_name=args.scheduler, min_lr=args.min_lr,
             training_family_ids=training_family_ids, checkpoint_config=checkpoint_config,
             resume_checkpoint=checkpoint if args.resume else None,
+            threshold=args.threshold,
+            focal_gamma=args.focal_gamma,
         )
-
-        
-
-    #adb losses 
-    #venus x losses 
-    #training loop 
-
-
-    # train() 
-
-# example save code during training below
-#     torch.save(
-#     {
-#         "encoder_state_dict": encoder.state_dict(),
-#         "head_state_dict": head.state_dict(),
-#     },
-#     "checkpoints/best.pt",
-# )
