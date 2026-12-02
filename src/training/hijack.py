@@ -24,7 +24,7 @@ AA_TO_ID = {
     for index, aa in enumerate("ACDEFGHIKLMNPQRSTVWY", start=1)
 }
 
-def masked_dino_layer(layer, hidden, key_mask) : 
+def masked_dino_layer(layer, hidden, key_mask, attention_callback=None) :
     #we wish to apply the masking for variable length proteins in a batch for each head  
     normalized = layer.norm1(hidden) 
 
@@ -39,14 +39,20 @@ def masked_dino_layer(layer, hidden, key_mask) :
             attention.attention_head_size
         ).transpose(1,2) 
 
-    #reapply attention with mask with shape B,H,L,A this allows us to perform the masking for each sequence at each head 
-    attended = F.scaled_dot_product_attention( 
-        split_heads(attention.query), 
-        split_heads(attention.key), 
-        split_heads(attention.value), 
-        attn_mask=key_mask, 
-        dropout_p=0.0 #Frozen 
-    ) 
+    #reapply attention with mask with shape B,H,L,A this allows us to perform the masking for each sequence at each head
+    query, key, value = (split_heads(p) for p in (attention.query, attention.key, attention.value))
+    if attention_callback is None:
+        attended = F.scaled_dot_product_attention(
+            query, key, value,
+            attn_mask=key_mask,
+            dropout_p=0.0 #Frozen
+        )
+    else:
+        #explicit softmax so attention weights can be inspected
+        scores = query @ key.transpose(-1, -2) / math.sqrt(attention.attention_head_size)
+        probabilities = scores.masked_fill(~key_mask, float("-inf")).softmax(dim=-1)
+        attention_callback(probabilities)
+        attended = probabilities @ value
 
     #get back in expected shape B,L,H the shape objectives expect
     attended = attended.transpose(1,2).reshape(batch, length, -1) 
@@ -219,27 +225,137 @@ class MLPAdapter(nn.Module) :
             nn.GELU(), 
             nn.Linear(dim,dim)
         ) 
-    def forward(self, token_ids) : 
-        out = self.network(token_ids) 
-        return out 
+    def forward(self, token_ids, attention_mask = None) :
+        out = self.network(token_ids)
+        return out
 
-# Other adapter networks/objectives 
+class ConvAdapter(nn.Module) :
+    #depthwise conv so each channel sees its neighbors without adding a full model
+    def __init__(self, dim = 384, kernel = 9) :
+        super().__init__()
+        self.depthwise = nn.Conv1d(dim, dim, kernel, padding = kernel // 2, groups = dim)
+
+    def forward(self, residues, attention_mask) :
+        #zero pads so they don't leak into real residues
+        x = (residues * attention_mask.unsqueeze(-1)).transpose(1, 2)
+        return self.depthwise(x).transpose(1, 2)
+
+# Other adapter networks/objectives
+
+def sinusoidal_table(length, dim) :
+    positions = torch.arange(length, dtype = torch.float32)[:, None]
+    frequencies = 10000.0 ** (-torch.arange(0, dim, 2, dtype = torch.float32) / dim)
+    angles = positions * frequencies
+    table = torch.empty(length, dim)
+    table[:, 0::2] = angles.sin()
+    table[:, 1::2] = angles[:, :dim // 2].cos()
+    return table
+
+
+def build_dino_backbone(model_path, init, seed, keep_positions = False) :
+    pretrained = AutoModel.from_pretrained(model_path, local_files_only = True)
+    if init == "pretrained" :
+        return pretrained
+    if init == "shuffled" :
+        #permute values within each tensor, keep norms and layer scales as pretrained
+        generator = torch.Generator().manual_seed(seed)
+        keep = ("norm", "layer_scale", "mask_token", "patch_embeddings")
+        with torch.no_grad() :
+            for name, parameter in pretrained.named_parameters() :
+                if any(key in name for key in keep) :
+                    continue
+                flat = parameter.flatten()
+                permutation = torch.randperm(flat.numel(), generator = generator)
+                #draw the permutation anyway so the weight shuffle matches the default shuffled arm
+                if keep_positions and "position_embeddings" in name :
+                    continue
+                parameter.copy_(flat[permutation].view_as(parameter))
+        return pretrained
+    #fork so the backbone draw doesn't shift the rng for embeddings and head
+    with torch.random.fork_rng(devices = []) :
+        torch.manual_seed(seed)
+        backbone = AutoModel.from_config(pretrained.config)
+    if init == "random_ls" :
+        #random weights but pretrained layer scales and norms
+        source = dict(pretrained.named_parameters())
+        with torch.no_grad() :
+            for name, parameter in backbone.named_parameters() :
+                if "norm" in name or "layer_scale" in name :
+                    parameter.copy_(source[name])
+    return backbone
+
+
+class TinyTransformerEncoder(nn.Module) :
+    #small trainable context mixer baseline
+    def __init__(self, dim = 56, layers = 2, heads = 4, max_length = 1022, encoder_dropout = 0.0) :
+        super().__init__()
+        self.output_dim = dim
+        self.residue_embedding = nn.Embedding(22, dim, padding_idx = 0)
+        self.register_buffer("positions", sinusoidal_table(max_length, dim), persistent = False)
+        layer = nn.TransformerEncoderLayer(dim, heads, dim_feedforward = 2 * dim, dropout = 0.1,
+                                           batch_first = True, norm_first = True)
+        self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor = False)
+        self.output_dropout = nn.Dropout(encoder_dropout)
+
+    def forward(self, token_ids, attention_mask) :
+        x = self.residue_embedding(token_ids) + self.positions[:token_ids.shape[1]]
+        return self.output_dropout(self.encoder(x, src_key_padding_mask = ~attention_mask))
+
+
+class AttentionStats :
+    #per layer and head averages over proteins
+    #entropy: 1 uniform, 0 focused
+    #distance_ratio: 1 position blind, below 1 local
+    #cls_mass: share of attention spent on cls
+    def __init__(self, layers, heads) :
+        self.sums = {k: torch.zeros(layers, heads, dtype = torch.float64)
+                     for k in ("entropy", "distance_ratio", "cls_mass")}
+        self.proteins = 0
+
+    def __call__(self, layer, probabilities, valid) :
+        p = probabilities[:, :, 1:, :].double() #residue queries only
+        query_valid = valid[:, None, 1:].double()
+        n = valid[:, 1:].sum(dim = 1).double() #residues per protein
+
+        def average(values) :
+            return (values * query_valid).sum(dim = -1) / n[:, None]
+
+        entropy = -(p * p.clamp_min(1e-12).log()).sum(dim = -1) / (n + 1).log()[:, None, None]
+        residue_p = p[..., 1:]
+        index = torch.arange(residue_p.shape[-1], device = p.device, dtype = torch.float64)
+        distance = (index[:, None] - index[None, :]).abs()
+        mean_distance = (residue_p * distance).sum(dim = -1) / residue_p.sum(dim = -1).clamp_min(1e-12)
+        uniform = ((n ** 2 - 1) / (3 * n))[:, None, None] #mean |i-j| if attention were uniform
+        self.sums["entropy"][layer] += average(entropy).sum(dim = 0).cpu()
+        self.sums["distance_ratio"][layer] += average(mean_distance / uniform).sum(dim = 0).cpu()
+        self.sums["cls_mass"][layer] += average(p[..., 0]).sum(dim = 0).cpu()
+        if layer == 0 :
+            self.proteins += p.shape[0]
+
+    def summary(self) :
+        return {"proteins": self.proteins,
+                **{k: (v / self.proteins).tolist() for k, v in self.sums.items()}}
 
 class DinoProteinEncoder(nn.Module) :  
     # adapter wrapper for the dino_v2 backbone
-    def __init__(self, backbone, max_length = 1022, adapter = None,
-                 encoder_dropout = 0.0, position_encoding = "learned") :
-        # take in the frozen backbone and max protein arguments 
-        super().__init__() 
-        self.backbone = backbone 
-        dim = backbone.config.hidden_size  
+    def __init__(self, backbone, max_length = 1022, adapter = None, adapter_kernel = 9,
+                 encoder_dropout = 0.0, position_encoding = "learned", no_backbone = False,
+                 patch_stats = None, exit_layer = None) :
+        # take in the frozen backbone and max protein arguments
+        super().__init__()
+        self.backbone = None if no_backbone else backbone
+        dim = backbone.config.hidden_size
+        self.output_dim = dim
+        self.exit_layer = exit_layer #none runs every block
         self.output_dropout = nn.Dropout(p = encoder_dropout)
 
-        self.input_adapter = None 
-        if adapter : 
-            if adapter == "mlp" : 
-                self.input_adapter = MLPAdapter(dim = dim) 
-        
+        self.input_adapter = None
+        if adapter :
+            if adapter == "mlp" :
+                self.input_adapter = MLPAdapter(dim = dim)
+            elif adapter == "conv" :
+                self.input_adapter = ConvAdapter(dim = dim, kernel = adapter_kernel)
+
 
         #embedding for a single residue is 1 of 22 AA tokens, each with dim of the frozen backbone (this is key for self attention) 
         # 22 AA x backbone_dim
@@ -250,17 +366,27 @@ class DinoProteinEncoder(nn.Module) :
 
         # initializing embedding layers to random weights 
         nn.init.normal_(self.residue_embedding.weight, std = 0.02) 
-        nn.init.normal_(self.position_embedding.weight, std = 0.02)  
+        nn.init.normal_(self.position_embedding.weight, std = 0.02)
 
-        if position_encoding == "sinusoidal" :
-            positions = torch.arange(max_length, dtype = torch.float32)[:, None]
-            frequencies = 10000.0 ** (-torch.arange(0, dim, 2, dtype = torch.float32) / dim)
-            angles = positions * frequencies
-            table = torch.empty_like(self.position_embedding.weight)
-            table[:, 0::2] = angles.sin()
-            table[:, 1::2] = angles[:, :dim // 2].cos()
-            #match the initial scale of the learned position embeddings
-            table *= 0.02 / table.std(unbiased = False)
+        if patch_stats is not None :
+            #draw residue tokens from the distribution of dino image patches
+            covariance = patch_stats["covariance"] + 1e-5 * torch.eye(dim)
+            distribution = torch.distributions.MultivariateNormal(patch_stats["mean"], covariance_matrix = covariance)
+            with torch.no_grad() :
+                self.residue_embedding.weight[1:] = distribution.sample((21,))
+
+        if position_encoding in ("sinusoidal", "dino2d") :
+            if position_encoding == "sinusoidal" :
+                table = sinusoidal_table(max_length, dim)
+                #match the initial scale of the learned position embeddings
+                table *= 0.02 / table.std(unbiased = False)
+            else :
+                #snake residues across dino's 37x37 patch grid so neighbors stay adjacent
+                grid = backbone.config.image_size // backbone.config.patch_size
+                index = torch.arange(max_length)
+                row, col = index // grid, index % grid
+                col = torch.where(row % 2 == 0, col, grid - 1 - col) #odd rows run right to left
+                table = backbone.embeddings.position_embeddings[0, 1:].detach()[row * grid + col] #skip cls position
             with torch.no_grad():
                 self.position_embedding.weight.copy_(table)
             self.position_embedding.weight.requires_grad_(False)
@@ -269,8 +395,8 @@ class DinoProteinEncoder(nn.Module) :
         with torch.no_grad(): 
             self.residue_embedding.weight[0].zero_() 
 
-    def forward(self, token_ids, attention_mask) :  
-        length = token_ids.shape[1]  
+    def forward(self, token_ids, attention_mask, attention_callback = None) :
+        length = token_ids.shape[1]
         if length > self.position_embedding.num_embeddings:
             raise ValueError("Sequence exceeds the configured maximum length")
         #initialize positions vector
@@ -279,8 +405,10 @@ class DinoProteinEncoder(nn.Module) :
 
         residues = self.residue_embedding(token_ids)
         if self.input_adapter is not None:
-            residues = residues + self.input_adapter(residues)
+            residues = residues + self.input_adapter(residues, attention_mask)
         residues = residues + self.position_embedding(positions)
+        if self.backbone is None:
+            return self.output_dropout(residues)
 
         #below is a token we put at the front of the sequence to attend over all residues 
         #we need this because DINO_v2 
@@ -308,8 +436,10 @@ class DinoProteinEncoder(nn.Module) :
         outputs = inputs 
 
         #recompute attention with mask for each layer
-        for layer in self.backbone.encoder.layer:
-            outputs = masked_dino_layer(layer, outputs, key_mask)
+        for index, layer in enumerate(self.backbone.encoder.layer[:self.exit_layer]):
+            callback = None if attention_callback is None else (
+                lambda probabilities, i = index: attention_callback(i, probabilities, valid))
+            outputs = masked_dino_layer(layer, outputs, key_mask, callback)
 
         outputs = self.backbone.layernorm(outputs)[:, 1:]
 
@@ -434,6 +564,7 @@ def train(
     encoder.to(device)
     heads.to(device)
     parameters = [p for module in (encoder, heads) for p in module.parameters() if p.requires_grad]
+    print(f"trainable parameters: {sum(p.numel() for p in parameters):,}")
     optimizer = torch.optim.AdamW(parameters, lr=lr)
     scheduler = None
     if scheduler_name == "cosine":
@@ -619,15 +750,38 @@ if __name__ == "__main__" :
     parser = argparse.ArgumentParser() 
     parser.add_argument( "--backbone", 
                         default = "dinov2-small", 
-                        choices = ["dinov2-small"],
-                        help = "put base model of choice in models/ and give name of file in this argument" 
-                        ) 
-    parser.add_argument("--random_backbone", action="store_true",
-                        help="Initialize DINO from config with random weights")
-    parser.add_argument("--adapter",  
-                        choices = ["mlp"],
-                        help = "Enable an input adapter" 
-                       )   
+                        choices = ["dinov2-small", "tiny_transformer"],
+                        help = "put base model of choice in models/ and give name of file in this argument"
+                        )
+    parser.add_argument("--backbone_init", choices=["pretrained", "random", "shuffled", "random_ls"],
+                        default="pretrained",
+                        help="shuffled permutes weights within tensors, random_ls is random with pretrained layer scales and norms")
+    parser.add_argument("--shuffle_keep_positions", action="store_true",
+                        help="With --backbone_init shuffled, leave dino's position embeddings unshuffled")
+    parser.add_argument("--no_backbone", action="store_true",
+                        help="Pass residue and position embeddings directly to the head")
+    parser.add_argument("--adapter",
+                        choices = ["mlp", "conv"],
+                        help = "Enable an input adapter"
+                       )
+    parser.add_argument("--adapter_kernel", type=int, default=9,
+                        help="Conv adapter kernel size (odd)")
+    parser.add_argument("--train_layernorm", action="store_true",
+                        help="Unfreeze dino layernorm weights and biases")
+    parser.add_argument("--freeze_encoder", action="store_true",
+                        help="Train mode: freeze every encoder weight so only the head trains")
+    parser.add_argument("--embedding_init", choices=["normal", "patch_stats"], default="normal",
+                        help="patch_stats samples residue tokens from models/<backbone>/patch_stats.pt")
+    parser.add_argument("--exit_layer", type=int, default=None,
+                        help="Stop after this many dino blocks (default: all)")
+    parser.add_argument("--tiny_dim", type=int, default=56)
+    parser.add_argument("--tiny_layers", type=int, default=2)
+    parser.add_argument("--dump_attention", type=int, default=0,
+                        help="Eval mode: attention stats over this many proteins (use --batch_size 1)")
+    parser.add_argument("--data_seed", type=int, default=3407,
+                        help="Seed for train/valid/test row selection; --seed controls init and batch order")
+    parser.add_argument("--valid_limit", type=int, default=None,
+                        help="Maximum number of validation rows, sampled with --data_seed")
     parser.add_argument("--mode", 
                         type = str,  
                         default = "train",
@@ -665,7 +819,7 @@ if __name__ == "__main__" :
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--encoder_dropout", type=float,
                         help="Dropout on encoder outputs (default: 0.0)")
-    parser.add_argument("--position_encoding", choices=["learned", "sinusoidal"],
+    parser.add_argument("--position_encoding", choices=["learned", "sinusoidal", "dino2d"],
                         default="learned", help="Positional embeddings for a fresh encoder")
     parser.add_argument("--family_balanced_sampling", action="store_true",
                         help="Sample VENUS-X training rows by inverse square-root family count")
@@ -705,6 +859,7 @@ if __name__ == "__main__" :
         saved_config.setdefault("threshold", 0.5)
         saved_config.setdefault("focal_gamma", 0.0)
         saved_config.setdefault("random_backbone", False)
+        saved_config.setdefault("no_backbone", False)
         if args.resume:
             requested_epochs = args.epochs
             for name, value in saved_config.items():
@@ -712,7 +867,8 @@ if __name__ == "__main__" :
                     setattr(args, name, value)
             args.epochs = requested_epochs if requested_epochs is not None else saved_config["epochs"]
         else:
-            for name in ("backbone", "adapter", "position_encoding", "random_backbone"):
+            for name in ("backbone", "adapter", "adapter_kernel", "position_encoding", "backbone_init",
+                         "no_backbone", "train_layernorm", "exit_layer", "tiny_dim", "tiny_layers"):
                 setattr(args, name, saved_config[name])
             if args.encoder_dropout is None or args.mode == "eval":
                 args.encoder_dropout = saved_config["encoder_dropout"]
@@ -748,6 +904,21 @@ if __name__ == "__main__" :
         parser.error("Loss weights must be nonnegative, finite, and at least one must be positive")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is not available; use --device cpu")
+    dino_only = (args.backbone_init != "pretrained" or args.train_layernorm or args.adapter
+                 or args.embedding_init != "normal" or args.exit_layer or args.no_backbone
+                 or args.position_encoding == "dino2d" or args.dump_attention)
+    if args.backbone != "dinov2-small" and dino_only:
+        parser.error("Backbone init, interface, exit layer and attention options require --backbone dinov2-small")
+    if args.exit_layer is not None and not 1 <= args.exit_layer <= 12:
+        parser.error("--exit_layer must be in [1, 12]")
+    if args.shuffle_keep_positions and args.backbone_init != "shuffled":
+        parser.error("--shuffle_keep_positions requires --backbone_init shuffled")
+    if args.freeze_encoder and args.mode != "train":
+        parser.error("--freeze_encoder only applies to --mode train")
+    if args.adapter_kernel % 2 == 0:
+        parser.error("--adapter_kernel must be odd")
+    if args.valid_limit is not None and args.valid_limit <= 0:
+        parser.error("--valid_limit must be greater than 0")
     project_root = Path(__file__).resolve().parents[2]
     task = checkpoint["task"] if args.mode == "eval" else (
         "pretrain" if args.mode == "pretrain" else (
@@ -764,29 +935,32 @@ if __name__ == "__main__" :
 
     #loading model
     model_path = project_root / "models" / args.backbone
-    backbone = AutoModel.from_pretrained(model_path, local_files_only=True)
-    if args.random_backbone:
-        config = backbone.config
-        del backbone
-        # Keep the same RNG state for the trainable encoder inputs and head.
-        with torch.random.fork_rng(devices=[]):
-            torch.random.default_generator.manual_seed(args.seed)
-            backbone = AutoModel.from_config(config)
+    backbone = None
+    if args.backbone == "dinov2-small" :
+        backbone = build_dino_backbone(model_path, args.backbone_init, args.seed,
+                                       keep_positions = args.shuffle_keep_positions)
 
-    #freezing backbone
-    for parameter in backbone.parameters(): 
-        parameter.requires_grad = False   
+        #freezing backbone, optionally leaving layernorms trainable
+        for name, parameter in backbone.named_parameters():
+            parameter.requires_grad = args.train_layernorm and "norm" in name
 
-    encoder = None 
-    if args.backbone == "dinov2-small" :  
+        patch_stats = (torch.load(model_path / "patch_stats.pt", weights_only=True)
+                       if args.embedding_init == "patch_stats" else None)
         encoder = DinoProteinEncoder(
-            backbone, adapter = args.adapter, encoder_dropout = args.encoder_dropout,
-            position_encoding = args.position_encoding,
+            backbone, adapter = args.adapter, adapter_kernel = args.adapter_kernel,
+            encoder_dropout = args.encoder_dropout, position_encoding = args.position_encoding,
+            no_backbone = args.no_backbone, patch_stats = patch_stats, exit_layer = args.exit_layer,
         )
+    else :
+        encoder = TinyTransformerEncoder(dim = args.tiny_dim, layers = args.tiny_layers,
+                                         encoder_dropout = args.encoder_dropout)
     if checkpoint is not None and not args.resume:
         encoder.load_state_dict(checkpoint["encoder_state_dict"])
+    #stage 2 head only, like the paper's frozen encoders
+    if args.freeze_encoder:
+        encoder.requires_grad_(False)
 
-    embedding_dim = backbone.config.hidden_size  
+    embedding_dim = encoder.output_dim
 
     #loading dataset and dataloader
     dataset,loader = None, None
@@ -810,7 +984,7 @@ if __name__ == "__main__" :
             valid_size = min(len(dataset) - 1, max(1, int(len(dataset) * args.valid_fraction)))
             train_dataset, valid_dataset = random_split(
                 dataset, [len(dataset) - valid_size, valid_size],
-                generator=torch.Generator().manual_seed(args.seed),
+                generator=torch.Generator().manual_seed(args.data_seed),
             )
         checkpoint_config.update({
             "dataset_size": len(dataset), "train_indices": list(train_dataset.indices),
@@ -858,12 +1032,13 @@ if __name__ == "__main__" :
             dataset_dir / "train.csv",
             task=task,
             limit=args.limit,
-            subset_seed=args.seed if args.train_subset == "random" else None,
+            subset_seed=args.data_seed if args.train_subset == "random" else None,
         )
         valid_dataset = VenusXDataset(
             dataset_dir / "valid.csv",
             task=task,
-            limit=args.limit,
+            limit=args.valid_limit,
+            subset_seed=args.data_seed, #random seeded rows instead of the first ones
         )
 
         sampler = None
@@ -916,7 +1091,8 @@ if __name__ == "__main__" :
             dataset_dir / f"{args.eval_split}.csv",
             task=task,
             limit=args.limit,
-        )  
+            subset_seed=args.data_seed, #limit acts as a seeded random test subset
+        )
         test_loader = DataLoader(
             test_dataset, batch_size=args.batch_size, shuffle=False,
             collate_fn=test_dataset.collate_proteins,
@@ -932,6 +1108,22 @@ if __name__ == "__main__" :
 
     if args.mode == "eval":
         heads.load_state_dict(checkpoint["heads_state_dict"])
+        if args.dump_attention:
+            #attention diagnostics on the first n proteins of the eval split
+            stats = AttentionStats(args.exit_layer or backbone.config.num_hidden_layers,
+                                   backbone.config.num_attention_heads)
+            encoder.to(args.device).eval()
+            seen = 0
+            with torch.no_grad():
+                for batch in tqdm(test_loader, desc="Attention", leave=False):
+                    encoder(batch["token_ids"].to(args.device), batch["attention_mask"].to(args.device),
+                            attention_callback=stats)
+                    seen += len(batch["uids"])
+                    if seen >= args.dump_attention:
+                        break
+            output = args.checkpoint.parent / f"attention_{args.eval_split}.json"
+            output.write_text(json.dumps(stats.summary(), indent=2))
+            print(f"wrote {output}")
         metrics = evaluate(
             encoder, heads, test_loader, task, args.device, training_family_ids, loss_weights,
             threshold=args.threshold,

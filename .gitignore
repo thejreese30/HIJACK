@@ -5,4 +5,7 @@ venus_x/
 models/ 
 tests/ 
 notes.txt 
-checkpoints/
+checkpoints/ 
+*.bak 
+*.xlsx 
+images/*
