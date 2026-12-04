@@ -121,7 +121,7 @@ class MiniLMProteinEncoder(nn.Module) :
             with torch.no_grad() :
                 self.residue_embedding.weight[1:] = distribution.sample((21,))
 
-        if position_encoding in ("sinusoidal", "bert1d") :
+        if position_encoding in ("sinusoidal", "miniLM1d") :
             if position_encoding == "sinusoidal" :
                 table = sinusoidal_table(max_length, dim)
                 #match the initial scale of the learned position embeddings

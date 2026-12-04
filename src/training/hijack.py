@@ -10,6 +10,7 @@ from torch.utils.data import Dataset, DataLoader, Subset, WeightedRandomSampler,
 from torch.nn.utils.rnn import pad_sequence
 
 from transformers import AutoModel 
+from hijack_miniLM import build_minilm_backbone, MiniLMProteinEncoder
 
 from tqdm.auto import tqdm 
 from itertools import islice  
@@ -750,7 +751,7 @@ if __name__ == "__main__" :
     parser = argparse.ArgumentParser() 
     parser.add_argument( "--backbone", 
                         default = "dinov2-small", 
-                        choices = ["dinov2-small", "tiny_transformer"],
+                        choices = ["dinov2-small", "tiny_transformer", "minilm"],
                         help = "put base model of choice in models/ and give name of file in this argument"
                         )
     parser.add_argument("--backbone_init", choices=["pretrained", "random", "shuffled", "random_ls"],
@@ -770,8 +771,9 @@ if __name__ == "__main__" :
                         help="Unfreeze dino layernorm weights and biases")
     parser.add_argument("--freeze_encoder", action="store_true",
                         help="Train mode: freeze every encoder weight so only the head trains")
-    parser.add_argument("--embedding_init", choices=["normal", "patch_stats"], default="normal",
-                        help="patch_stats samples residue tokens from models/<backbone>/patch_stats.pt")
+    parser.add_argument("--embedding_init", choices=["normal", "patch_stats", "word_stats"], default="normal",
+                        help="patch_stats samples residue tokens from models/<backbone>/patch_stats.pt;" \
+                        "word_stats does the same from models/minilm/word_stats.pt")
     parser.add_argument("--exit_layer", type=int, default=None,
                         help="Stop after this many dino blocks (default: all)")
     parser.add_argument("--tiny_dim", type=int, default=56)
@@ -819,7 +821,7 @@ if __name__ == "__main__" :
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--encoder_dropout", type=float,
                         help="Dropout on encoder outputs (default: 0.0)")
-    parser.add_argument("--position_encoding", choices=["learned", "sinusoidal", "dino2d"],
+    parser.add_argument("--position_encoding", choices=["learned", "sinusoidal", "dino2d", "miniLM1d"],
                         default="learned", help="Positional embeddings for a fresh encoder")
     parser.add_argument("--family_balanced_sampling", action="store_true",
                         help="Sample VENUS-X training rows by inverse square-root family count")
@@ -904,11 +906,21 @@ if __name__ == "__main__" :
         parser.error("Loss weights must be nonnegative, finite, and at least one must be positive")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is not available; use --device cpu")
-    dino_only = (args.backbone_init != "pretrained" or args.train_layernorm or args.adapter
+    frozen_only = (args.backbone_init != "pretrained" or args.train_layernorm or args.adapter
                  or args.embedding_init != "normal" or args.exit_layer or args.no_backbone
-                 or args.position_encoding == "dino2d" or args.dump_attention)
-    if args.backbone != "dinov2-small" and dino_only:
-        parser.error("Backbone init, interface, exit layer and attention options require --backbone dinov2-small")
+                 or args.position_encoding in ("dino2d", "miniLM1d") or args.dump_attention)
+    if args.backbone not in ("dinov2-small", "minilm") and frozen_only:
+        parser.error("Backbone init, interface, exit layer and attention options require "
+                     "--backbone dinov2-small or minilm")
+    if args.position_encoding == "dino2d" and args.backbone != "dinov2-small":
+        parser.error("--position_encoding dino2d requires --backbone dinov2-small")
+    if args.position_encoding == "miniLM1d" and args.backbone != "minilm":
+        parser.error("--position_encoding miniLM1d requires --backbone minilm")
+    if args.embedding_init == "patch_stats" and args.backbone != "dinov2-small":
+        parser.error("--embedding_init patch_stats requires --backbone dinov2-small")
+    if args.embedding_init == "word_stats" and args.backbone != "minilm":
+        parser.error("--embedding_init word_stats requires --backbone minilm")
+
     if args.exit_layer is not None and not 1 <= args.exit_layer <= 12:
         parser.error("--exit_layer must be in [1, 12]")
     if args.shuffle_keep_positions and args.backbone_init != "shuffled":
@@ -950,6 +962,23 @@ if __name__ == "__main__" :
             backbone, adapter = args.adapter, adapter_kernel = args.adapter_kernel,
             encoder_dropout = args.encoder_dropout, position_encoding = args.position_encoding,
             no_backbone = args.no_backbone, patch_stats = patch_stats, exit_layer = args.exit_layer,
+        )
+    elif args.backbone == "minilm" :
+        backbone = build_minilm_backbone(model_path, args.backbone_init, args.seed,
+                                         keep_positions = args.shuffle_keep_positions)
+
+        #option to freeze backbone  leaving layernorms trainable.
+        #make sure to use LayerNorm with miniLM as dino path uses "norm" with lower case norm
+        
+        for name, parameter in backbone.named_parameters() :
+            parameter.requires_grad = args.train_layernorm and "layernorm" in name.lower()
+
+        word_stats = (torch.load(model_path / "word_stats.pt", weights_only = True)
+                      if args.embedding_init == "word_stats" else None)
+        encoder = MiniLMProteinEncoder(
+            backbone, adapter = args.adapter, adapter_kernel = args.adapter_kernel,
+            encoder_dropout = args.encoder_dropout, position_encoding = args.position_encoding,
+            no_backbone = args.no_backbone, word_stats = word_stats, exit_layer = args.exit_layer,
         )
     else :
         encoder = TinyTransformerEncoder(dim = args.tiny_dim, layers = args.tiny_layers,
