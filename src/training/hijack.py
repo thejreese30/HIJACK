@@ -807,14 +807,9 @@ if __name__ == "__main__" :
                        )  
     parser.add_argument(
         "--venus_dataset",
-        choices=[
-            "VenusX_Res_Dom_MP50",
-            "VenusX_Res_Dom_X",
-            "VenusX_Res_Evo_X",
-            "VenusX_Frag_Dom_MF50",
-        ],
         default="VenusX_Res_Dom_X",
-        help="VENUS-X benchmark to train on",
+        #validated against data/venus_x/scratch after parsing, not a fixed list
+        help="VENUS-X dataset directory name under data/venus_x/scratch",
     ) 
     parser.add_argument("--checkpoint", type=Path) 
     parser.add_argument("--threshold", type=float, default=0.5,
@@ -937,6 +932,15 @@ if __name__ == "__main__" :
     if args.valid_limit is not None and args.valid_limit <= 0:
         parser.error("--valid_limit must be greater than 0")
     project_root = Path(__file__).resolve().parents[2]
+    #any downloaded dataset is usable, so check the directory instead of a hardcoded list
+    if args.mode != "pretrain":
+        venus_root = project_root / "data/venus_x/scratch"
+        if not (venus_root / args.venus_dataset).is_dir():
+            available = sorted(d.name for d in venus_root.glob("VenusX_*") if d.is_dir())
+            parser.error(
+                f"--venus_dataset '{args.venus_dataset}' not found in data/venus_x/scratch; "
+                f"available: {', '.join(available) if available else 'none, download a dataset first'}"
+            )
     task = checkpoint["task"] if args.mode == "eval" else (
         "pretrain" if args.mode == "pretrain" else (
             "fragment" if args.venus_dataset.startswith("VenusX_Frag_") else "residue"
