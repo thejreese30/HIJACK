@@ -2,7 +2,13 @@
 .venv/
 alpha_db/ 
 venus_x/
-models/ 
+models/*
+!models/dinov2-small/
+models/dinov2-small/*
+!models/dinov2-small/patch_stats.pt
+!models/minilm/
+models/minilm/*
+!models/minilm/word_stats.pt
 tests/ 
 notes.txt 
 checkpoints/ 
