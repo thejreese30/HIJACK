@@ -86,6 +86,11 @@ class VenusXDataset(Dataset) :
     def __len__(self): 
         return len(self.records) 
 
+    @staticmethod
+    def row_id(row) :
+        #interpro sets have uid, bindb has id, epi has only pdb_id
+        return row.get("uid") or row.get("id") or row.get("pdb_id") or ""
+
     def __getitem__(self,index) : 
         #get row with the input index 
         row = self.records[index] 
@@ -104,7 +109,7 @@ class VenusXDataset(Dataset) :
                 json.loads(row["label"]), dtype=torch.long
             )
             if len(labels) != len(token_ids):
-                raise ValueError(f"Sequence/label mismatch: {row['uid']}")
+                raise ValueError(f"Sequence/label mismatch: {self.row_id(row)}")
         else:
             labels = torch.tensor(
                 int(row["interpro_label"]), dtype=torch.long
@@ -114,7 +119,7 @@ class VenusXDataset(Dataset) :
         if self.task == "residue":
             labels = labels[:self.max_length]
 
-        return row["uid"], token_ids, labels 
+        return self.row_id(row), token_ids, labels 
 
     # collect p
     def collate_proteins(self, batch):
