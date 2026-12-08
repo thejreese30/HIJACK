@@ -19,3 +19,6 @@ images/*
 __pycache__/
 *.pyc
 .DS_Store
+minilm.txt 
+*.xlsx 
+data/images/data/test-00000-of-00002.parquet

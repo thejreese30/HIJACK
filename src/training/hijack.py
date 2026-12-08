@@ -11,6 +11,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from transformers import AutoModel 
 from hijack_miniLM import build_minilm_backbone, MiniLMProteinEncoder
+from hijack_esm import build_esm_backbone, esm_token_map, ESMProteinEncoder
 
 from tqdm.auto import tqdm 
 from itertools import islice  
@@ -258,6 +259,17 @@ def sinusoidal_table(length, dim) :
     return table
 
 
+def haar_orthogonal(rows, columns, generator) :
+    #uniform draw over matrices with orthonormal columns, via sign corrected gaussian qr
+    q, r = torch.linalg.qr(torch.randn(rows, columns, generator = generator))
+    signs = torch.sign(torch.diagonal(r))
+    signs[signs == 0] = 1
+    return q * signs
+
+
+#hand back the frozen backbone under one weight condition so gaps can be attributed
+#pretrained leaves dino as trained and random throws it away entirely, while the conditions
+#in between each break exactly one property and hold everything else fixed
 def build_dino_backbone(model_path, init, seed, keep_positions = False) :
     pretrained = AutoModel.from_pretrained(model_path, local_files_only = True)
     if init == "pretrained" :
@@ -276,6 +288,31 @@ def build_dino_backbone(model_path, init, seed, keep_positions = False) :
                 if keep_positions and "position_embeddings" in name :
                     continue
                 parameter.copy_(flat[permutation].view_as(parameter))
+        return pretrained
+    if init == "spectrum" :
+        #a weight matrix does two separable jobs: it picks which input directions to listen to,
+        #and it sets how loudly each one gets amplified, and shuffling wrecks both at once
+        #so here we keep the loudness profile exactly as trained and aim it at random directions
+        #if this still scores like pretrained then the loudness carried the transfer,
+        #and if it falls to shuffled then the learned directions did
+        generator = torch.Generator().manual_seed(seed)
+        orthogonal_generator = torch.Generator().manual_seed(seed + 1)
+        keep = ("norm", "layer_scale", "mask_token", "patch_embeddings")
+        with torch.no_grad() :
+            for name, parameter in pretrained.named_parameters() :
+                if any(key in name for key in keep) :
+                    continue
+                flat = parameter.flatten()
+                permutation = torch.randperm(flat.numel(), generator = generator)
+                #keep drawing in the shuffled arm's order so this differs from it in one way only
+                if parameter.ndim != 2 :
+                    #vectors have no spectrum to hold onto, so match the shuffled arm here
+                    parameter.copy_(flat[permutation].view_as(parameter))
+                    continue
+                values = torch.linalg.svdvals(parameter)
+                left = haar_orthogonal(parameter.shape[0], values.numel(), orthogonal_generator)
+                right = haar_orthogonal(parameter.shape[1], values.numel(), orthogonal_generator)
+                parameter.copy_(left * values @ right.T)
         return pretrained
     #fork so the backbone draw doesn't shift the rng for embeddings and head
     with torch.random.fork_rng(devices = []) :
@@ -756,10 +793,10 @@ if __name__ == "__main__" :
     parser = argparse.ArgumentParser() 
     parser.add_argument( "--backbone", 
                         default = "dinov2-small", 
-                        choices = ["dinov2-small", "tiny_transformer", "minilm"],
+                        choices = ["dinov2-small", "tiny_transformer", "minilm", "esm2_t30_150M_UR50D"],
                         help = "put base model of choice in models/ and give name of file in this argument"
                         )
-    parser.add_argument("--backbone_init", choices=["pretrained", "random", "shuffled", "random_ls"],
+    parser.add_argument("--backbone_init", choices=["pretrained", "random", "shuffled", "random_ls", "spectrum"],
                         default="pretrained",
                         help="shuffled permutes weights within tensors, random_ls is random with pretrained layer scales and norms")
     parser.add_argument("--shuffle_keep_positions", action="store_true",
@@ -909,7 +946,7 @@ if __name__ == "__main__" :
     frozen_only = (args.backbone_init != "pretrained" or args.train_layernorm or args.adapter
                  or args.embedding_init != "normal" or args.exit_layer or args.no_backbone
                  or args.position_encoding in ("dino2d", "miniLM1d") or args.dump_attention)
-    if args.backbone not in ("dinov2-small", "minilm") and frozen_only:
+    if args.backbone not in ("dinov2-small", "minilm", "esm2_t30_150M_UR50D") and frozen_only:
         parser.error("Backbone init, interface, exit layer and attention options require "
                      "--backbone dinov2-small or minilm")
     if args.position_encoding == "dino2d" and args.backbone != "dinov2-small":
@@ -921,10 +958,22 @@ if __name__ == "__main__" :
     if args.embedding_init == "word_stats" and args.backbone != "minilm":
         parser.error("--embedding_init word_stats requires --backbone minilm")
 
-    if args.exit_layer is not None and not 1 <= args.exit_layer <= 12:
-        parser.error("--exit_layer must be in [1, 12]")
+    #esm2 t30 is 30 blocks deep, the other backbones are 12
+    layer_budget = 30 if args.backbone.startswith("esm2") else 12
+    if args.exit_layer is not None and not 1 <= args.exit_layer <= layer_budget:
+        parser.error(f"--exit_layer must be in [1, {layer_budget}]")
     if args.shuffle_keep_positions and args.backbone_init != "shuffled":
         parser.error("--shuffle_keep_positions requires --backbone_init shuffled")
+    if args.backbone_init == "spectrum" and args.backbone != "dinov2-small":
+        parser.error("--backbone_init spectrum requires --backbone dinov2-small")
+    if args.backbone.startswith("esm2"):
+        #esm brings its own amino acid vocabulary, rotary positions and no adapter hook
+        if args.embedding_init != "normal":
+            parser.error("esm uses its own amino acid embeddings; drop --embedding_init")
+        if args.position_encoding != "learned":
+            parser.error("esm applies rotary positions inside attention; drop --position_encoding")
+        if args.adapter:
+            parser.error("--adapter is not wired for the esm path")
     if args.freeze_encoder and args.mode != "train":
         parser.error("--freeze_encoder only applies to --mode train")
     if args.adapter_kernel % 2 == 0:
@@ -988,6 +1037,20 @@ if __name__ == "__main__" :
             backbone, adapter = args.adapter, adapter_kernel = args.adapter_kernel,
             encoder_dropout = args.encoder_dropout, position_encoding = args.position_encoding,
             no_backbone = args.no_backbone, word_stats = word_stats, exit_layer = args.exit_layer,
+        )
+    elif args.backbone == "esm2_t30_150M_UR50D" :
+        backbone = build_esm_backbone(model_path, args.backbone_init, args.seed)
+
+        #esm norms are LayerNorm inside the blocks and emb_layer_norm_after at the end
+        for name, parameter in backbone.named_parameters() :
+            lowered = name.lower()
+            parameter.requires_grad = args.train_layernorm and (
+                "layernorm" in lowered or "layer_norm" in lowered)
+
+        token_map, specials = esm_token_map(model_path)
+        encoder = ESMProteinEncoder(
+            backbone, token_map, specials, encoder_dropout = args.encoder_dropout,
+            no_backbone = args.no_backbone, exit_layer = args.exit_layer,
         )
     else :
         encoder = TinyTransformerEncoder(dim = args.tiny_dim, layers = args.tiny_layers,
