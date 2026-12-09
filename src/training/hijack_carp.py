@@ -70,7 +70,7 @@ def get_dilation_rate_schedule(max_dilation_rate=128, num_dilation_repetitions=2
     return get_powers_of_2_up_to_n(max_dilation_rate) * num_dilation_repetitions
 
 
-class CARPProteinEncoder(nn.Module):
+class CARPEncoder(nn.Module):
     def __init__(
         self,
         embedding_dim=8,
