@@ -13,6 +13,7 @@ from transformers import AutoModel
 from hijack_miniLM import build_minilm_backbone, MiniLMProteinEncoder
 from hijack_esm import build_esm_backbone, esm_token_map, ESMProteinEncoder
 from hijack_carp import CARPEncoder
+from hijack_mlp import MLPEncoder
 
 from tqdm.auto import tqdm 
 from itertools import islice  
@@ -794,7 +795,7 @@ if __name__ == "__main__" :
     parser = argparse.ArgumentParser() 
     parser.add_argument( "--backbone", 
                         default = "dinov2-small", 
-                        choices = ["dinov2-small", "tiny_transformer", "minilm", "esm2_t30_150M_UR50D", "carp_cnn"],
+                        choices = ["dinov2-small", "tiny_transformer", "minilm", "esm2_t30_150M_UR50D", "carp_cnn", "mlp"],
                         help = "put base model of choice in models/ and give name of file in this argument"
                         )
     parser.add_argument("--backbone_init", choices=["pretrained", "random", "shuffled", "random_ls", "spectrum"],
@@ -821,6 +822,7 @@ if __name__ == "__main__" :
                         help="Stop after this many dino blocks (default: all)")
     parser.add_argument("--tiny_dim", type=int, default=56)
     parser.add_argument("--tiny_layers", type=int, default=2)
+    parser.add_argument("--mlp_window_size", type=int, default=15, help="Odd window size for the MLP encoder. Set to 1 for pointwise encoder. Set to > 1 for windowed encoder.")
     parser.add_argument("--dump_attention", type=int, default=0,
                         help="Eval mode: attention stats over this many proteins (use --batch_size 1)")
     parser.add_argument("--data_seed", type=int, default=3407,
@@ -900,6 +902,7 @@ if __name__ == "__main__" :
         saved_config.setdefault("focal_gamma", 0.0)
         saved_config.setdefault("random_backbone", False)
         saved_config.setdefault("no_backbone", False)
+        saved_config.set_default("mlp_window_size", parser.get_default("mlp_window_size"))
         if args.resume:
             requested_epochs = args.epochs
             for name, value in saved_config.items():
@@ -908,7 +911,7 @@ if __name__ == "__main__" :
             args.epochs = requested_epochs if requested_epochs is not None else saved_config["epochs"]
         else:
             for name in ("backbone", "adapter", "adapter_kernel", "position_encoding", "backbone_init",
-                         "no_backbone", "train_layernorm", "exit_layer", "tiny_dim", "tiny_layers"):
+                         "no_backbone", "train_layernorm", "exit_layer", "tiny_dim", "tiny_layers", "mlp_window_size"):
                 setattr(args, name, saved_config[name])
             if args.encoder_dropout is None or args.mode == "eval":
                 args.encoder_dropout = saved_config["encoder_dropout"]
@@ -947,9 +950,11 @@ if __name__ == "__main__" :
     frozen_only = (args.backbone_init != "pretrained" or args.train_layernorm or args.adapter
                  or args.embedding_init != "normal" or args.exit_layer or args.no_backbone
                  or args.position_encoding in ("dino2d", "miniLM1d") or args.dump_attention)
-    if args.backbone == "carp_cnn":
+    if args.backbone == "mlp" and (args.mlp_window_size < 1 or args.mlp_window_size % 2 == 0):
+        parser.error("--mlp_window_size must be set to a positive odd value.")
+    if args.backbone in ("carp_cnn", "mlp"):
         if args.backbone_init != "random":
-            parser.error("--backbone carp_cnn must be --backbone init random")
+            parser.error(f"--backbone {args.backbone} requires random initialization: --backbone init random")
         
         if (
             args.adapter != parser.get_default("adapter") or args.train_layernorm
@@ -959,7 +964,7 @@ if __name__ == "__main__" :
             or args.position_encoding != parser.get_default("position_encoding")
         ):
             parser.error(
-                "carp_cnn: --adapter, --train_layernorm, nondefault --embedding init, "
+                f"{args.backbone}: --adapter, --train_layernorm, nondefault --embedding init, "
                 "nondefault --position_encoding, --exit_layer, --no_backbone, and "
                 "--dump_attention aren't supported."
             )
@@ -1072,6 +1077,8 @@ if __name__ == "__main__" :
         )
     elif args.backbone == "carp_cnn":
         encoder = CARPEncoder(encoder_dropout=args.encoder_dropout)
+    elif args.backbone == "mlp":
+        encoder = MLPEncoder(window_size=args.mlp_window_size, encoder_dropout=args.encoder_dropout)
     else :
         encoder = TinyTransformerEncoder(dim = args.tiny_dim, layers = args.tiny_layers,
                                          encoder_dropout = args.encoder_dropout)
