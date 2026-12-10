@@ -952,9 +952,11 @@ if __name__ == "__main__" :
             parser.error("--backbone carp_cnn must be --backbone init random")
         
         if (
-            args.adapter is None or args.train_layernorm or args.embedding_init != "normal"
-            or args.exit_layer is not None or args.no_backbone or args.dump_attention
-            or args.position_encoding != "learned"
+            args.adapter != parser.get_default("adapter") or args.train_layernorm
+            or args.embedding_init != parser.get_default("embedding_init")
+            or args.exit_layer != parser.get_default("exit_layer") or args.no_backbone
+            or args.dump_attention != parser.get_default("dump_attention")
+            or args.position_encoding != parser.get_default("position_encoding")
         ):
             parser.error(
                 "carp_cnn: --adapter, --train_layernorm, nondefault --embedding init, "
