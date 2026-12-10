@@ -12,6 +12,7 @@ from torch.nn.utils.rnn import pad_sequence
 from transformers import AutoModel 
 from hijack_miniLM import build_minilm_backbone, MiniLMProteinEncoder
 from hijack_esm import build_esm_backbone, esm_token_map, ESMProteinEncoder
+from hijack_carp import CARPEncoder
 
 from tqdm.auto import tqdm 
 from itertools import islice  
@@ -793,7 +794,7 @@ if __name__ == "__main__" :
     parser = argparse.ArgumentParser() 
     parser.add_argument( "--backbone", 
                         default = "dinov2-small", 
-                        choices = ["dinov2-small", "tiny_transformer", "minilm", "esm2_t30_150M_UR50D"],
+                        choices = ["dinov2-small", "tiny_transformer", "minilm", "esm2_t30_150M_UR50D", "carp_cnn"],
                         help = "put base model of choice in models/ and give name of file in this argument"
                         )
     parser.add_argument("--backbone_init", choices=["pretrained", "random", "shuffled", "random_ls", "spectrum"],
@@ -946,9 +947,26 @@ if __name__ == "__main__" :
     frozen_only = (args.backbone_init != "pretrained" or args.train_layernorm or args.adapter
                  or args.embedding_init != "normal" or args.exit_layer or args.no_backbone
                  or args.position_encoding in ("dino2d", "miniLM1d") or args.dump_attention)
-    if args.backbone not in ("dinov2-small", "minilm", "esm2_t30_150M_UR50D") and frozen_only:
+    if args.backbone == "carp_cnn":
+        if args.backbone_init != "random":
+            parser.error("--backbone carp_cnn must be --backbone init random")
+        
+        if (
+            args.adapter != parser.get_default("adapter") or args.train_layernorm
+            or args.embedding_init != parser.get_default("embedding_init")
+            or args.exit_layer != parser.get_default("exit_layer") or args.no_backbone
+            or args.dump_attention != parser.get_default("dump_attention")
+            or args.position_encoding != parser.get_default("position_encoding")
+        ):
+            parser.error(
+                "carp_cnn: --adapter, --train_layernorm, nondefault --embedding init, "
+                "nondefault --position_encoding, --exit_layer, --no_backbone, and "
+                "--dump_attention aren't supported."
+            )
+    elif args.backbone not in ("dinov2-small", "minilm", "esm2_t30_150M_UR50D") and frozen_only:
         parser.error("Backbone init, interface, exit layer and attention options require "
                      "--backbone dinov2-small or minilm")
+        
     if args.position_encoding == "dino2d" and args.backbone != "dinov2-small":
         parser.error("--position_encoding dino2d requires --backbone dinov2-small")
     if args.position_encoding == "miniLM1d" and args.backbone != "minilm":
@@ -1052,6 +1070,8 @@ if __name__ == "__main__" :
             backbone, token_map, specials, encoder_dropout = args.encoder_dropout,
             no_backbone = args.no_backbone, exit_layer = args.exit_layer,
         )
+    elif args.backbone == "carp_cnn":
+        encoder = CARPEncoder(encoder_dropout=args.encoder_dropout)
     else :
         encoder = TinyTransformerEncoder(dim = args.tiny_dim, layers = args.tiny_layers,
                                          encoder_dropout = args.encoder_dropout)
