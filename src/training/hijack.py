@@ -902,7 +902,7 @@ if __name__ == "__main__" :
         saved_config.setdefault("focal_gamma", 0.0)
         saved_config.setdefault("random_backbone", False)
         saved_config.setdefault("no_backbone", False)
-        saved_config.set_default("mlp_window_size", parser.get_default("mlp_window_size"))
+        saved_config.setdefault("mlp_window_size", parser.get_default("mlp_window_size"))
         if args.resume:
             requested_epochs = args.epochs
             for name, value in saved_config.items():
